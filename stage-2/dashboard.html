@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Exposure · Operations</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink:#19213a; --muted:#59667c; --rule:#dfe4ed; --accent:#5145cc;
+  font: 15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  color:var(--ink); background:#f5f7fb;
+}
+* { box-sizing:border-box }
+[hidden] { display:none !important }
+body,h1,h2,p,dl,dd { margin:0 }
+body { min-height:100vh; display:flex; flex-direction:column }
+main, .bar { width:min(1220px,92%); margin-inline:auto }
+button,input,select { font:inherit; color:inherit; border:1px solid #c9d1df; border-radius:9px; background:white }
+button,select { cursor:pointer }
+button { display:inline-flex; align-items:center; justify-content:center; gap:9px; font-weight:600; padding:0 16px; min-height:42px }
+button:hover,select:hover { background:#f2f3fa; border-color:#9da8be }
+button:disabled { cursor:wait; opacity:.7 }
+:focus-visible { outline:3px solid #7972ed; outline-offset:3px }
+svg.icon { width:19px; height:19px; flex:none; stroke:currentColor; fill:none; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+header { background:#fff; border-bottom:1px solid var(--rule) }
+.bar,.brand,.tools,.topline,.table-head,.filter,.day,dt { display:flex; align-items:center; gap:12px }
+.bar,.topline,.table-head { justify-content:space-between }
+.bar { min-height:72px }
+.brand { font-size:21px; font-weight:730; letter-spacing:-.8px; gap:9px }
+.brand span { color:var(--muted); font-weight:500; letter-spacing:0; font-size:14px; margin-left:7px; padding-left:16px; border-left:1px solid var(--rule) }
+.tools { font-size:14px }
+.primary { color:white; border-color:var(--accent); background:var(--accent) }
+.primary:hover { background:#4136b3; border-color:#4136b3 }
+main { padding-block:36px 60px }
+h1 { font-size:clamp(25px,3vw,32px); letter-spacing:-1.1px; line-height:1.2 }
+h2 { font-size:21px; letter-spacing:-.5px }
+p { color:var(--muted) }
+.panel { border:1px solid var(--rule); border-radius:16px; background:white; box-shadow:0 2px 4px #1f294306 }
+#gate { display:grid; grid-template-columns:43% 57%; max-width:880px; margin:auto; overflow:hidden; box-shadow:0 18px 56px #1d244411 }
+body:not(.connected) main { margin-block:auto }
+body:not(.connected) { background:radial-gradient(#dce1ef 1px,transparent 1px) 50% 50% / 22px 22px }
+.art { display:flex; align-items:center; background:#171d40; overflow:hidden }
+.art svg { width:100% }
+.entry { padding:clamp(30px,4.3vw,62px) }
+.entry p { margin:14px 0 28px }
+label { font-weight:600; font-size:14px }
+.field { position:relative; display:flex; align-items:center; margin:7px 0 16px }
+.field input { min-width:0; width:100%; height:48px; padding:0 46px 0 14px; font-size:16px }
+.field button { position:absolute; right:4px; padding:0 10px; color:var(--muted); border:none; background:transparent }
+.field button:hover { color:var(--accent) }
+.entry .primary { width:100%; height:48px }
+.note { font-size:13px; color:var(--muted); display:flex; align-items:center; gap:7px; margin-top:20px }
+.note svg.icon { width:16px }
+.feedback { margin-top:12px; color:#ae263f; background:#fff1f3; padding:10px 14px; border-radius:8px; font-size:14px }
+#problem { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:0 0 22px }
+.tools form { display:flex; align-items:center; gap:10px }
+.tools .field { margin:0; width:190px }
+.tools input { height:42px }
+.tools form label,.tools .long { display:none }
+.day { border-radius:8px; background:#e9ecf5; color:#46536a; padding:5px 11px; gap:6px; font-size:14px; font-weight:600 }
+#refresh { margin-left:auto }
+.metrics { display:grid; grid-template-columns:1.15fr repeat(3,1fr); gap:16px; margin-block:24px 28px }
+.metrics > div { padding:21px 23px; min-width:0 }
+dt { font-weight:550; font-size:14px; color:#4c5870; gap:10px }
+dt .icon { width:32px; height:32px; border-radius:10px; padding:6px; background:#eeecff; color:var(--accent) }
+dd { font-size:clamp(26px,3vw,36px); letter-spacing:-1px; font-weight:660; margin-top:10px; font-variant-numeric:tabular-nums; line-height:1.2; overflow-wrap:anywhere }
+.risk { color:white; background:#1e254c; position:relative; overflow:hidden; border-color:#1e254c }
+.risk dt { color:#f0f1ff }
+.risk .icon { background:#383f69; color:#a4f4eb }
+.risk:after { content:""; position:absolute; inset:0; background:repeating-radial-gradient(circle at 110% 110%,transparent 0 11px,#919bff38 12px 13px); mask-image:linear-gradient(90deg,transparent 42%,black) }
+.tardy .icon { color:#9a5200; background:#fff2d8 }
+.flagged .icon { color:#b42342; background:#ffedf1 }
+.list { overflow:hidden }
+.table-head { padding:22px 24px }
+.table-head p { margin-top:3px; font-size:14px }
+.filter { gap:10px; color:var(--muted) }
+select { padding:9px 32px 9px 12px; color:var(--ink); font-weight:500; font-size:14px }
+table { width:100%; border-collapse:collapse; table-layout:fixed; font-size:14px; text-align:left }
+td, th { border-top:1px solid #e7ebf2; padding:15px 12px; overflow-wrap:anywhere }
+th { padding-block:11px; background:#f7f8fc; font-size:13px; font-weight:600; color:var(--muted) }
+th:first-child,td:first-child { padding-left:24px; width:19% }
+th:nth-child(2) { width:17% }
+th:nth-child(3) { width:24% }
+th:nth-child(4) { width:17% }
+th:nth-child(5) { width:10% }
+td:first-child { font-weight:600 }
+td:nth-child(4),td:nth-child(2) { font:13px/1.5 ui-monospace,Menlo,monospace; color:#42506a }
+tbody tr:hover { background:#f9faff }
+.eco,.state { padding:3px 9px; border-radius:6px; font-size:13px; font-weight:550; display:inline-block; vertical-align:middle }
+.eco { background:#ecf0f6; color:#44516a; margin-right:5px }
+.wren { background:#f0edff; color:#6145ad }
+.crane { background:#e5f5f3; color:#10635a }
+.heron { background:#eaf1ff; color:#2c589e }
+.state { border-radius:20px; background:#edf3ff; color:#355498; white-space:nowrap }
+.state:before { content:""; display:inline-block; width:6px; height:6px; background:currentColor; border-radius:50%; margin:0 6px 2px 0 }
+.overdue { background:#fff3da; color:#874600 }
+.exploited { background:#ffebf0; color:#ae2142 }
+#empty { text-align:center; padding:44px 18px; border-top:1px solid var(--rule) }
+#empty svg { color:var(--accent); width:32px; height:32px }
+#empty strong { display:block; margin:8px 0 4px; font-size:17px }
+.sr { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap }
+@media(max-width:1000px) {
+  .metrics { gap:10px }
+  .metrics > div { padding:16px }
+  .bar,.tools { gap:8px }
+  .brand span { display:none }
+  .tools form { gap:6px }
+  td,th { padding-inline:7px }
+  th:first-child,td:first-child { padding-left:14px }
+}
+@media(max-width:900px) {
+  .metrics { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  table,tbody { display:block }
+  thead { position:absolute; clip-path:inset(50%); height:1px; width:1px; overflow:hidden }
+  tr { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:13px; border-top:1px solid var(--rule); padding:18px }
+  td,td:first-child { width:auto; border:none; padding:0 }
+  td:before { content:attr(data-label); display:block; color:var(--muted); font:500 12px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; margin-bottom:3px }
+  .table-head { padding:18px }
+}
+@media(max-width:710px) {
+  #gate { display:block; max-width:470px }
+  .art { height:126px; justify-content:center }
+  .art svg { width:310px }
+  .entry { padding:26px 22px }
+  .bar { flex-wrap:wrap; min-height:62px; padding-block:12px }
+  .tools,.tools form { flex:1; min-width:0 }
+  .tools .field { flex:1; width:auto; min-width:0 }
+  .connected .brand { width:100% }
+  .brand span { display:block }
+  button { padding-inline:11px }
+  main { padding:22px 0 38px }
+  .topline { gap:8px; flex-wrap:wrap }
+  .day { font-size:13px; padding:4px 8px }
+  .day .icon { display:none }
+  .metrics { margin:16px 0 20px }
+  .metrics > div { padding:14px }
+  dt { font-size:13px; gap:6px }
+  dt .icon { width:25px; height:25px; padding:4px }
+  .table-head { display:block }
+  .filter { margin-top:14px; justify-content:space-between }
+  select { font-size:16px; min-width:0; padding-right:8px }
+  h1 { font-size:23px }
+  #refresh { font-size:14px; gap:5px }
+}
+@media(max-width:400px) {
+  .metrics > div { padding:12px 10px }
+  dt .icon { display:none }
+  .topline h1 { font-size:20px }
+  .filter { display:grid; grid-template-columns:1fr; gap:4px }
+  #refresh .icon { display:none }
+  .day { padding:4px }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="brand">
+      <svg width="34" height="36" viewBox="0 0 34 36" aria-hidden="true">
+        <path fill="#5145cc" d="M17 1 33 9v11L17 35 1 20V9z"/>
+        <path fill="none" stroke="white" stroke-width="2.5" stroke-linejoin="round" d="m7 13 10-5 10 5-10 5zM7 19l10 6 10-6"/>
+      </svg>
+      Exposure <span>Operations</span>
+    </div>
+    <div class="tools" id="tools" hidden>
+      <button type="button" id="clear">Close</button>
+    </div>
+  </div>
+</header>
+<main>
+  <section id="gate" class="panel" aria-labelledby="welcome">
+    <div class="art" aria-hidden="true">
+      <svg viewBox="0 0 380 412" fill="none">
+        <defs>
+          <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="12" cy="12" r="1" fill="#9595ed" opacity=".32"/></pattern>
+          <radialGradient id="sky"><stop stop-color="#4945af"/><stop offset="1" stop-color="#171d40"/></radialGradient>
+          <linearGradient id="glass" x2="1" y2="1"><stop stop-color="#b6ceff"/><stop offset="1" stop-color="#7065ef"/></linearGradient>
+          <g id="tile" stroke-linejoin="round">
+            <path d="m-65 0 65 34L65 0v13L0 48l-65-35Z" fill="#4438ae" stroke="#908aff"/>
+            <path d="m0 34 65-34v13L0 48Z" fill="#6358e6"/>
+            <path d="M0-34 65 0 0 34-65 0Z" fill="url(#glass)" stroke="#d4e0ff" stroke-width="1.5"/>
+          </g>
+          <g id="node"><circle r="12" fill="#222e59" stroke="#6275ad"/><circle r="4.5" fill="#6defdc"/></g>
+        </defs>
+        <rect width="380" height="412" fill="url(#sky)"/>
+        <rect width="380" height="412" fill="url(#grid)"/>
+        <g transform="translate(190 206)">
+          <g stroke="#8f9ced" stroke-opacity=".36">
+            <circle r="175"/><circle r="133"/><circle r="98" stroke-dasharray="4 6"/>
+            <path d="M-190 0h380M0-206v412M-155-155l310 310m0-310-310 310" stroke-dasharray="3 6"/>
+          </g>
+          <path stroke="#87e6ed" d="M-133 0A133 133 0 0 1-94-94M94 94A133 133 0 0 1 0 133"/>
+          <use href="#node" x="-133"/><use href="#node" x="94" y="94"/>
+          <use href="#node" y="-133"/><use href="#node" x="133"/>
+          <use href="#node" x="-94" y="94"/><use href="#node" x="94" y="-94"/>
+          <use href="#tile" y="24"/><use href="#tile" y="-6"/><use href="#tile" y="-36"/>
+          <path d="m-31-36 31-16 31 16L0-20Z" stroke="white" stroke-width="2.5"/>
+          <path d="m-11-36 11-6 11 6-11 6Z" fill="white"/>
+        </g>
+      </svg>
+    </div>
+    <div class="entry">
+      <h1 id="welcome">Operations dashboard</h1>
+      <p>Enter your ops token to review fleet risk, open exposures and fix-by days.</p>
+      <div id="access">
+        <form id="login" autocomplete="off">
+          <label for="token">Ops token</label>
+          <div class="field">
+            <input id="token" data-testid="dashboard-token" type="password" aria-label="Ops token" placeholder="Enter ops token" autocapitalize="off" autocomplete="off" spellcheck="false">
+            <button type="button" id="reveal" aria-label="Show token" aria-pressed="false">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12q10-16 20 0-10 16-20 0Z"/><circle cx="12" cy="12" r="3"/><path id="slash" d="m3 3 18 18" hidden/></svg>
+            </button>
+          </div>
+          <button id="open" class="primary" type="submit" data-testid="dashboard-open">
+            <span><span id="action">Open</span><span class="long"> dashboard</span></span>
+            <svg class="icon long" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
+          </button>
+        </form>
+      </div>
+      <div id="error" class="feedback" role="alert" data-testid="dashboard-error" hidden></div>
+      <div class="note">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>
+        Close or reload to clear your token.
+      </div>
+    </div>
+  </section>
+  <div id="problem" class="feedback" role="alert" hidden>
+    Couldn’t load fleet data. Check the connection and try again.
+    <button id="retry" type="button">Retry</button>
+  </div>
+  <section id="fleet" aria-labelledby="overview" hidden>
+    <div class="topline">
+      <h1 id="overview" tabindex="-1">Fleet overview</h1>
+      <div class="day">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18"/></svg>
+        Day <span data-testid="summary-day"></span>
+      </div>
+      <button id="refresh" type="button" data-testid="dashboard-refresh">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v6h-6M4 19v-6h6M20 11a8 8 0 0 0-14-4M4 13a8 8 0 0 0 14 4"/></svg>
+        Refresh
+      </button>
+    </div>
+    <dl class="metrics" aria-label="All ecosystems">
+      <div class="panel risk">
+        <dt><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>Fleet risk</dt>
+        <dd data-testid="summary-risk"></dd>
+      </div>
+      <div class="panel">
+        <dt><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m2 7 10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>Open exposures</dt>
+        <dd data-testid="summary-open-exposures"></dd>
+      </div>
+      <div class="panel tardy">
+        <dt><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></svg>Overdue</dt>
+        <dd data-testid="summary-overdue"></dd>
+      </div>
+      <div class="panel flagged">
+        <dt><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m10 4-8 14q-1 3 2 3h16q3 0 2-3L14 4q-2-3-4 0ZM12 10v4m0 3v.1"/></svg>Exploited</dt>
+        <dd data-testid="summary-exploited-open"></dd>
+      </div>
+    </dl>
+    <section class="panel list" aria-labelledby="heading">
+      <div class="table-head">
+        <div><h2 id="heading">Open exposures</h2><p id="count"></p></div>
+        <label class="filter">Ecosystem
+          <select id="ecosystem" data-testid="exposures-ecosystem">
+            <option value="">All ecosystems</option>
+            <option value="plain">plain</option>
+            <option value="wren">wren</option>
+            <option value="heron">heron</option>
+            <option value="crane">crane</option>
+          </select>
+        </label>
+      </div>
+      <table aria-labelledby="heading" id="table">
+        <thead><tr>
+          <th scope="col">Deployment</th><th scope="col">Advisory</th><th scope="col">Package</th>
+          <th scope="col">Version</th><th scope="col">Fix by</th><th scope="col">State</th>
+        </tr></thead>
+        <tbody id="rows" data-testid="exposures"></tbody>
+      </table>
+      <div id="empty" hidden>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m7 12 3 3 7-7"/></svg>
+        <strong>No open exposures</strong><p id="emptyText"></p>
+      </div>
+    </section>
+  </section>
+  <p id="status" role="status" class="sr"></p>
+</main>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const token = byId("token");
+const filter = byId("ecosystem");
+const rows = byId("rows");
+const summaries = document.querySelectorAll("[data-testid^='summary-']");
+let request;
+
+function mask(show) {
+  token.type = show ? "text" : "password";
+  byId("reveal").setAttribute("aria-pressed", String(show));
+  byId("slash").toggleAttribute("hidden", !show);
+}
+
+function connected(active) {
+  const parent = active ? byId("tools") : byId("access");
+  if (byId("login").parentNode !== parent) parent.prepend(byId("login"));
+  document.body.classList.toggle("connected", active);
+  byId("tools").hidden = !active;
+  byId("gate").hidden = active;
+  byId("fleet").hidden = !active;
+}
+
+function loading(busy) {
+  byId("open").disabled = byId("refresh").disabled = busy;
+  byId("fleet").setAttribute("aria-busy", String(busy));
+  const opening = busy && byId("fleet").hidden;
+  byId("action").textContent = opening ? "Opening…" : "Open";
+  byId("open").querySelector(".long").hidden = opening;
+  if (busy) {
+    byId("count").textContent = byId("status").textContent = "Loading fleet…";
+    byId("empty").hidden = byId("table").hidden = true;
+    rows.replaceChildren();
+  }
+}
+
+function resetView() {
+  request?.abort();
+  request = null;
+  loading(false);
+  connected(false);
+  rows.replaceChildren();
+  for (const field of summaries) field.textContent = "";
+  byId("count").textContent = byId("status").textContent = byId("emptyText").textContent = "";
+  byId("problem").hidden = byId("error").hidden = true;
+  token.removeAttribute("aria-invalid");
+}
+
+function exposureRow(item) {
+  const row = document.createElement("tr");
+  const key = "exposure-" + item.deployment_id + "/" + item.advisory_id;
+  row.dataset.testid = key;
+  function cell(label, value, name) {
+    const td = row.insertCell();
+    td.dataset.label = label;
+    const text = document.createElement("span");
+    if (name) text.dataset.testid = key + "-" + name;
+    text.textContent = value;
+    td.append(text);
+    return text;
+  }
+  cell("Deployment", item.deployment_id);
+  cell("Advisory", item.advisory_id);
+  const pkg = cell("Package", " " + item.package, "package");
+  const eco = document.createElement("span");
+  eco.className = "eco " + item.ecosystem;
+  eco.textContent = item.ecosystem;
+  pkg.prepend(eco);
+  cell("Version", item.version, "version");
+  cell("Fix by", item.fix_by, "due").before("Day ");
+  const state = item.exploited ? "exploited" : item.overdue ? "overdue" : "open";
+  cell("State", state, "state").className = "state " + state;
+  return row;
+}
+
+function render(summary, page) {
+  const items = page.exposures;
+  for (const field of summaries) {
+    const key = field.dataset.testid.slice("summary-".length).replaceAll("-", "_");
+    field.textContent = summary[key];
+  }
+  rows.replaceChildren(...items.map(exposureRow));
+  byId("table").hidden = !items.length;
+  byId("empty").hidden = !!items.length;
+  byId("emptyText").textContent = filter.value
+    ? "No results for " + filter.value + ". Choose another ecosystem to see more."
+    : "The fleet has no reported exposures on day " + summary.day + ".";
+  const count = page.has_more ? "Showing the first 50 results" :
+    items.length + (items.length === 1 ? " result" : " results");
+  byId("count").textContent = count;
+  byId("status").textContent = "Fleet updated for day " + summary.day + ". " + count + ".";
+}
+
+function denied(message) {
+  resetView();
+  byId("error").textContent = message;
+  byId("error").hidden = false;
+  token.setAttribute("aria-invalid", "true");
+  token.focus();
+}
+
+async function loadFleet(event) {
+  event?.preventDefault();
+  const opening = byId("fleet").hidden;
+  if (!token.value.trim()) return denied("Enter your ops token to open the dashboard.");
+  let headers;
+  try {
+    headers = new Headers({Authorization: "Bearer " + token.value});
+  } catch {
+    return denied("This token contains invalid characters. Check the ops token and try again.");
+  }
+  request?.abort();
+  const controller = new AbortController();
+  request = controller;
+  const params = new URLSearchParams({limit: 50});
+  if (filter.value) params.set("ecosystem", filter.value);
+  byId("problem").hidden = byId("error").hidden = true;
+  token.removeAttribute("aria-invalid");
+  mask(false);
+  loading(true);
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const options = {headers, cache: "no-store", signal: controller.signal, redirect: "error"};
+    const responses = await Promise.all([
+      fetch("/summary", options), fetch("/exposures?" + params, options)
+    ]);
+    if (controller !== request) return;
+    if (responses.some(r => r.status === 401 || r.status === 403)) {
+      return denied("Access denied. Check that you’re using a current ops token.");
+    }
+    if (!responses.every(r => r.ok)) throw new Error();
+    const [summary, page] = await Promise.all(responses.map(r => r.json()));
+    if (controller !== request) return;
+    render(summary, page);
+    connected(true);
+    if (opening) byId("overview").focus({preventScroll:true});
+  } catch {
+    if (controller !== request) return;
+    resetView();
+    byId("problem").hidden = false;
+    byId("retry").focus();
+  } finally {
+    clearTimeout(timeout);
+    if (controller === request) {
+      request = null;
+      loading(false);
+    }
+  }
+}
+
+byId("login").addEventListener("submit", loadFleet);
+byId("refresh").addEventListener("click", loadFleet);
+byId("retry").addEventListener("click", loadFleet);
+filter.addEventListener("change", loadFleet);
+byId("reveal").addEventListener("click", () => mask(token.type === "password"));
+token.addEventListener("input", () => {
+  resetView();
+  filter.value = "";
+  token.focus();
+});
+function closeFleet() {
+  resetView();
+  token.value = filter.value = "";
+  mask(false);
+}
+byId("clear").addEventListener("click", () => {
+  closeFleet();
+  token.focus();
+});
+window.addEventListener("pagehide", closeFleet);
+</script>
+</body>
+</html>
