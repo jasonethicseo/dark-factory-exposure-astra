@@ -19,7 +19,7 @@ class Fixture:
     def __init__(self, eco, names, count=3):
         self.eco = eco
         self.s = dict(day=0, releases={}, advisories={}, opened={}, deployments={},
-                      requires={}, freezes={}, yanked={})
+                      requires={}, freezes={}, yanked={}, acceptances={})
         for name in names:
             self.s["releases"][self.key(name)] = [version(i) for i in range(1, count + 1)]
 
@@ -47,12 +47,91 @@ class Fixture:
         )
         fleet.refresh(self.s, advisory_id=aid)
 
-    def result(self, slots):
+    def accept(self, did, aid, until, start=0):
+        pairs = self.s["acceptances"].setdefault(did, {})
+        pairs.setdefault(aid, []).append({"from": start, "until": until})
+
+    def result(self, slots, day=0):
         return {(item["deployment_id"], item["package"]): item["version"]
-                for item in fleet.plan(self.s, 0, slots)}
+                for item in fleet.plan(self.s, day, slots)}
 
 
 class PlannerTest(unittest.TestCase):
+    def test_acceptance_is_inclusive_and_a_plan_is_not_a_scan(self):
+        f = Fixture("plain", ("app",), 2)
+        f.deploy("d", dict(app=1))
+        f.expose("app", 95)
+        f.accept("d", "0", 7)
+        f.accept("d", "0", 0)
+        self.assertEqual(f.result(1, 7), {})
+        # Even with another open advisory, only an unaccepted closure counts.
+        f.expose("app", 5, fixed=None)
+        self.assertEqual(f.result(1, 7), {})
+        expected = {("d", "app"): version(2)}
+        self.assertEqual(f.result(1, 14), expected)
+        f.s["plans"] = {"14": dict(day=14, slots=1, upgrades=fleet.plan(f.s, 14, 1))}
+        self.assertEqual(f.result(1, 21), expected)
+        f.s["day"] = 21
+        f.deploy("d", dict(app=2))
+        self.assertEqual(f.result(1, 28), {})
+
+    def test_reopening_acceptance_is_scoped_to_deployment_and_end_day(self):
+        f = Fixture("plain", ("app",))
+        f.expose("app", 95)
+        f.expose("app", 80, fixed=None, start=3)
+        f.expose("app", 20, fixed=3, start=2)
+        for did, until in (("long", 14), ("short", 0), ("none", None)):
+            f.deploy(did, dict(app=3))
+            if until is not None:
+                f.accept(did, "1", until)
+            f.deploy(did, dict(app=1))
+        # All have the same scan, open exposures, criticality and window.
+        # Only long has no risk from advisory 1 before the next window.
+        self.assertEqual(f.result(3), {
+            ("long", "app"): version(3), ("short", "app"): version(2),
+            ("none", "app"): version(2),
+        })
+
+    def test_expiry_preserves_deadline_of_a_continuing_exposure(self):
+        f = Fixture("plain", ("app",))
+        f.deploy("d", dict(app=1))
+        f.expose("app", 95)
+        f.expose("app", 90)
+        f.s["advisories"]["1"]["ranges"].append(dict(introduced=version(3), fixed=None))
+        f.expose("app", 80, start=2, fixed=3)
+        f.accept("d", "1", 14)
+        # Version 3 would retain an overdue exposure after today's acceptance
+        # expires. The new exposure on version 2 has a later deadline.
+        self.assertEqual(f.result(1, 14), {("d", "app"): version(2)})
+        f.accept("d", "1", 20, start=14)
+        self.assertEqual(f.result(1, 14), {("d", "app"): version(3)})
+
+    def test_accepted_companion_can_be_required_by_shared_fix(self):
+        f = Fixture("heron", ("app", "lib"), 2)
+        f.needs("app", 2, require("lib", 2))
+        f.expose("app")
+        f.expose("lib")
+        for did in ("a", "b", "c"):
+            f.deploy(did, dict(app=1, lib=1))
+            f.accept(did, "1", 10)
+        f.accept("c", "0", 10)
+        self.assertEqual(f.result(1), {})
+        self.assertEqual(f.result(2), {
+            (did, p): version(2) for did in ("a", "b") for p in ("app", "lib")
+        })
+
+    def test_future_freezes_delay_the_next_usable_window(self):
+        f = Fixture("plain", ("app", "core"), 2)
+        f.needs("app", 2, require("core", 1))
+        f.expose("app", 90)
+        for did, criticality in (("a", 1), ("b", 2)):
+            f.deploy(did, dict(app=1, core=1), criticality)
+            f.s["deployments"][did]["windows"] = list(range(7))
+        self.assertEqual(f.result(1), {("b", "app"): version(2)})
+        f.s["freezes"]["a"] = [{"from": 3, "until": 8}, {"from": 1, "until": 4}]
+        self.assertEqual(f.result(1), {("a", "app"): version(2)})
+        self.assertEqual(f.result(1, 8), {("b", "app"): version(2)})
+
     def test_both_reverse_clients_and_upper_bound(self):
         f = Fixture("plain", ("api", "worker", "lib"))
         f.deploy("d", dict(api=1, worker=1, lib=1))
@@ -131,7 +210,7 @@ class PlannerTest(unittest.TestCase):
 
     def test_exhaustive_small_fleets(self):
         rng = random.Random(1337)
-        for i in range(200):
+        for i in range(300):
             names = "abcde"[:rng.randint(2, 5)]
             f = Fixture(("plain", "wren", "crane", "heron")[i % 4], names)
             for p in names:
@@ -148,6 +227,10 @@ class PlannerTest(unittest.TestCase):
                         f.needs(p, v, *reqs)
             for did in ("d1", "d2", "d3"):
                 f.deploy(did, {p: rng.choice((1, 1, 2)) for p in names}, rng.randrange(1, 6))
+                if i >= 200:
+                    for aid in f.s["opened"][did]:
+                        if rng.random() < .4:
+                            f.accept(did, aid, rng.randint(0, 14))
             with self.subTest(case=i):
                 self.check_extensions(f, rng.randint(0, 6))
 
@@ -195,7 +278,9 @@ class PlannerTest(unittest.TestCase):
                 cost = {slot(did, p, v) for p, v in extra.items()}
                 if len(paid | cost) > slots or not valid(fixed | extra):
                     continue
-                for adv in f.s["advisories"].values():
+                for aid, adv in f.s["advisories"].items():
+                    if aid in f.s["acceptances"].get(did, {}):
+                        continue
                     p = adv["package"]
                     limit = adv["ranges"][0]["fixed"]
                     self.assertFalse(p in extra and base[p] < limit <= extra[p],

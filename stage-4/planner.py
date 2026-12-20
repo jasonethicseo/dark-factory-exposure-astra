@@ -34,7 +34,7 @@ class Catalog:
             yanked = set(state.get("yanked", {}).get(p, ()))
             self.available[p] = sum(1 << i for i, (_, v) in enumerate(entries) if v not in yanked)
 
-        for p, releases in state["requires"].items():
+        for p, releases in state.get("requires", {}).items():
             eco = p.partition("/")[0] if "/" in p else "plain"
             for text, reqs in releases.items():
                 bit = self.bits[p][version_key(text, eco)]
@@ -84,22 +84,52 @@ class Risk:
                 self.groups[p].append((high - low, changes))
                 high = low
 
-    def profile(self, p, history, gap):
+    def coverage(self, state, did, gap):
+        """Map each accepted pair to its current opening and covered days.
+
+        All recorded acceptances start on or before the plan day. Their union
+        over the projection is a prefix. A closed pair may reopen on upgrade
+        and is still covered until the same inclusive end day.
+        """
+        opened = state["all_opened"].get(did, {})
+        covered = defaultdict(dict)
+        for aid, periods in state.get("acceptances", {}).get(did, {}).items():
+            if aid not in self.advisories:
+                continue
+            days = max((a["until"] - self.day + 1 for a in periods
+                        if a["from"] <= self.day <= a["until"]), default=0)
+            if days:
+                p = package_key(self.advisories[aid])
+                covered[p][aid] = opened.get(aid), min(gap, days)
+        return covered
+
+    def profile(self, p, history, gap, covered):
         """Return the closure mask and groups ranked by avoided loss per criticality."""
-        key = p, frozenset(history.items()), gap
+        key = p, frozenset(history.items()), gap, frozenset(covered.items())
         if key in self.profiles:
             return self.profiles[key]
-        costs = {}
+        costs = {a: self.cost(self.advisories[a], start, self.day, gap)
+                 for a, start in history.items()}
+        before = sum(costs.values())
+        for aid, (opened, days) in covered.items():
+            # Subtract the accepted prefix, including today's extra weight.
+            # Preserve the deadline of a continuing exposure across expiry.
+            start = self.day if opened is None else opened
+            adv = self.advisories[aid]
+            costs[aid] = 0
+            if days < gap:
+                costs[aid] = (self.cost(adv, start, self.day, gap)
+                              - self.cost(adv, start, self.day, days))
+            if opened is not None:
+                before += costs[aid]
         remaining = residual = closes = 0
-        before = sum(self.cost(self.advisories[a], start, self.day, gap)
-                     for a, start in history.items())
         groups = []
         for mask, changes in self.groups[p]:
             for aid, delta in changes:
                 if aid not in costs:
-                    costs[aid] = self.cost(self.advisories[aid], history.get(aid, self.day),
-                                           self.day, gap)
+                    costs[aid] = self.cost(self.advisories[aid], self.day, self.day, gap)
                 residual += delta * costs[aid]
+                # Only unaccepted openings can force a closure under rule 4.
                 if aid in history:
                     remaining += delta
             if remaining < len(history):
@@ -110,14 +140,34 @@ class Risk:
         return result
 
 
+def _window_gap(state, did, day):
+    """Project to the next usable window, skipping entire frozen intervals."""
+    windows = state["deployments"][did]["windows"]
+
+    def next_window(after):
+        return after + min((weekday - after) % 7 or 7 for weekday in windows)
+
+    next_day = next_window(day)
+    periods = state.get("freezes", {}).get(did, ())
+    for freeze in sorted(periods, key=lambda period: period["from"]):
+        if freeze["from"] > next_day:
+            break
+        if next_day <= freeze["until"]:
+            next_day = next_window(freeze["until"])
+    # Limit the estimate to one quarter even for very long freezes.
+    return min(next_day - day, 180)
+
+
 class Deployment:
     def __init__(self, state, did, catalog, risk):
         self.did = did
         self.catalog = catalog
         dep = state["deployments"][did]
         self.criticality = dep["criticality"]
-        gap = min((weekday - risk.day) % 7 or 7 for weekday in dep["windows"])
-        self.profile = gap, frozenset(state["opened"][did].items())
+        gap = _window_gap(state, did, risk.day)
+        covered = risk.coverage(state, did, gap)
+        self.profile = (gap, frozenset(state["opened"][did].items()),
+                        frozenset(pair for values in covered.values() for pair in values.items()))
         history = defaultdict(dict)
         for aid, start in state["opened"][did].items():
             history[package_key(risk.advisories[aid])][aid] = start
@@ -138,7 +188,7 @@ class Deployment:
                     newer &= ~releases
             self.domains[p] = bit | newer
             if newer:
-                closes, groups = risk.profile(p, history[p], gap)
+                closes, groups = risk.profile(p, history[p], gap, covered[p])
                 self.ranks[p] = groups or [(0, newer)]
                 if closes & newer:
                     self.roots[p] = closes & newer

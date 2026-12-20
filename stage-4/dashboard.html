@@ -86,6 +86,14 @@ th:nth-child(2) { width:17% }
 th:nth-child(3) { width:24% }
 th:nth-child(4) { width:17% }
 th:nth-child(5) { width:10% }
+.with-acceptance th:first-child { width:16% }
+.with-acceptance th:nth-child(2) { width:15% }
+.with-acceptance th:nth-child(3) { width:19% }
+.with-acceptance th:nth-child(4) { width:15% }
+.with-acceptance th:nth-child(5) { width:9% }
+.with-acceptance th:nth-child(6) { width:13% }
+.accepted { color:#10635a; font-weight:600 }
+.unaccepted { color:var(--muted) }
 td:first-child { font-weight:600 }
 td:nth-child(4),td:nth-child(2) { font:13px/1.5 ui-monospace,Menlo,monospace; color:#42506a }
 tbody tr:hover { background:#f9faff }
@@ -117,6 +125,8 @@ tbody tr:hover { background:#f9faff }
   thead { position:absolute; clip-path:inset(50%); height:1px; width:1px; overflow:hidden }
   tr { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:13px; border-top:1px solid var(--rule); padding:18px }
   td,td:first-child { width:auto; border:none; padding:0 }
+  td.accepted { grid-column:1 / -1; display:flex; gap:8px; align-items:baseline }
+  td.unaccepted { display:none }
   td:before { content:attr(data-label); display:block; color:var(--muted); font:500 12px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; margin-bottom:3px }
   .table-head { padding:18px }
 }
@@ -278,6 +288,7 @@ tbody tr:hover { background:#f9faff }
         <thead><tr>
           <th scope="col">Deployment</th><th scope="col">Advisory</th><th scope="col">Package</th>
           <th scope="col">Version</th><th scope="col">Fix by</th><th scope="col">State</th>
+          <th scope="col" id="acceptedHeader" hidden>Accepted until</th>
         </tr></thead>
         <tbody id="rows" data-testid="exposures"></tbody>
       </table>
@@ -338,7 +349,7 @@ function resetView() {
   token.removeAttribute("aria-invalid");
 }
 
-function exposureRow(item) {
+function exposureRow(item, showAcceptance) {
   const row = document.createElement("tr");
   const key = "exposure-" + item.deployment_id + "/" + item.advisory_id;
   row.dataset.testid = key;
@@ -362,6 +373,13 @@ function exposureRow(item) {
   cell("Fix by", item.fix_by, "due").before("Day ");
   const state = item.exploited ? "exploited" : item.overdue ? "overdue" : "open";
   cell("State", state, "state").className = "state " + state;
+  if (showAcceptance) {
+    const accepted = item.accepted_until != null;
+    const until = accepted ? "Day " + item.accepted_until : "—";
+    const date = cell("Accepted until", until);
+    date.parentElement.className = accepted ? "accepted" : "unaccepted";
+    if (!accepted) date.setAttribute("aria-label", "Not accepted");
+  }
   return row;
 }
 
@@ -371,7 +389,10 @@ function render(summary, page) {
     const key = field.dataset.testid.slice("summary-".length).replaceAll("-", "_");
     field.textContent = summary[key];
   }
-  rows.replaceChildren(...items.map(exposureRow));
+  const showAcceptance = items.some(item => item.accepted_until != null);
+  byId("acceptedHeader").hidden = !showAcceptance;
+  byId("table").classList.toggle("with-acceptance", showAcceptance);
+  rows.replaceChildren(...items.map(item => exposureRow(item, showAcceptance)));
   byId("table").hidden = !items.length;
   byId("empty").hidden = !!items.length;
   byId("emptyText").textContent = filter.value
@@ -379,7 +400,8 @@ function render(summary, page) {
     : "The fleet has no reported exposures on day " + summary.day + ".";
   const count = page.has_more ? "Showing the first 50 results" :
     items.length + (items.length === 1 ? " result" : " results");
-  byId("count").textContent = count;
+  byId("count").textContent = count + (showAcceptance
+    ? " · Fleet risk excludes accepted exposures through the listed day." : "");
   byId("status").textContent = "Fleet updated for day " + summary.day + ". " + count + ".";
 }
 
