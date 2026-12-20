@@ -1,11 +1,14 @@
 """Black-box checks against an isolated service process and temporary database."""
 
+import base64
+import hashlib
 import json
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from http.client import HTTPConnection
@@ -71,6 +74,15 @@ class HTTPTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_dashboard_serves_local_page_without_credentials(self):
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=2)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/dashboard")
+        res = conn.getresponse()
+        self.assertEqual(res.status, 200)
+        self.assertEqual(res.headers.get_content_type(), "text/html")
+        self.assertEqual(res.read(), Path(__file__).with_name("dashboard.html").read_bytes())
+
     def test_precedence_and_visibility(self):
         path = "/deployments/missing/scans"
         for token, status in [(None, 401), ("f", 403), ("s", 404)]:
@@ -95,16 +107,102 @@ class HTTPTests(unittest.TestCase):
             return self.request("/releases", "f", RELEASE, "shared", 201)
 
         with ThreadPoolExecutor(50) as pool:
-            self.assertEqual(list(pool.map(race, range(50))), [{"release": RELEASE}] * 50)
+            self.assertEqual(list(pool.map(race, range(50))), [{"release": dict(RELEASE, ecosystem="plain")}] * 50)
         self.request("/releases", "f", RELEASE, "other", 409)
         self.request("/deployments/A/scans", "s", SCAN, "shared")
         self.request("/advisories", "f", ADVISORY, "adv", 201)
         self.request("/releases", "f", dict(RELEASE, day=2, version="1.1.0"), "new", 201)
         plan = self.request("/plans", "o", {"day": 7, "slots": 2}, "p", 201)
         self.assertEqual(plan["plan"]["upgrades"],
-                         [{"deployment_id": "A", "package": "lib", "version": "1.1.0"}])
+                         [{"deployment_id": "A", "ecosystem": "plain", "package": "lib", "version": "1.1.0"}])
         self.request("/plans", "o", {"day": 7, "slots": 2}, "other", 409)
         self.assertEqual(self.request("/summary", "o")["open_exposures"], 1)
+
+    def test_equivalent_versions_and_filter(self):
+        packages = []
+        spellings = [
+            ("wren", "1.0.0+build", "1.0.0+scan"),
+            ("heron", "1.0", "0!1"),
+            ("crane", "1.00", "0:1.0-00"),
+            ("plain", "1.0.0", "1.0.0"),
+        ]
+        for eco, released, scanned in spellings:
+            record = dict(RELEASE, ecosystem=eco, version=released)
+            self.request("/releases", "f", record, eco, 201)
+            duplicate = self.request("/releases", "f", dict(record, version=scanned), eco+"dup", 409)
+            self.assertEqual(duplicate["error"]["code"], "already_released")
+            packages.append(dict(ecosystem=eco, package="lib", version=scanned))
+        for eco, _, _ in spellings:
+            advisory = dict(ADVISORY, advisory_id=eco, ecosystem=eco)
+            self.request("/advisories", "f", advisory, eco+"adv", 201)
+        scanned = self.request("/deployments/A/scans", "s", dict(SCAN, packages=packages), "scan")
+        self.assertEqual(scanned["deployment"]["packages"], sorted(packages, key=lambda p: p["ecosystem"]))
+        for eco, _, version in spellings:
+            page = self.request("/exposures?limit=1&ecosystem="+eco, "t")
+            self.assertFalse(page["has_more"])
+            self.assertEqual([(p["ecosystem"], p["version"]) for p in page["exposures"]], [(eco, version)])
+        self.request("/exposures?ecosystem=unknown", "o", expected=422)
+        self.request("/exposures?ecosystem=", "o", expected=422)
+
+    def test_predecessor_replay_keeps_legacy_payload(self):
+        # A compact Stage 1 archive. Construct the wire data directly so the
+        # test also runs in a standalone checkout without earlier stage files.
+        state = reset(RESET)
+        del state["yanked"], state["freezes"]
+        state["releases"]["lib"] = ["1.0.0"]
+        state["day"] = 2
+        state["deployments"]["A"].update(packages=SCAN["packages"], last_scan_day=2)
+        lines = [encode(state)]
+        for role, kind, target, body, status, answer in [
+            ("feed", "releases", None, RELEASE, 201, {"release": RELEASE}),
+            ("scanner", "scans", "A", SCAN, 200, {"deployment": state["deployments"]["A"]}),
+        ]:
+            name = encode([role, "old"]).decode()
+            digest = hashlib.sha256(encode([kind, target, body])).hexdigest()
+            lines.append(encode(name) + b" " + encode([digest, status, answer]))
+        data = base64.b64encode(zlib.compress(b"\n".join(lines), 1)).decode()
+        archive = {"format": "exposure-1", "data": data, "sha256": hashlib.sha256(data.encode()).hexdigest()}
+        self.request("/_test/import", None, archive, expected=204)
+        self.assertEqual(self.request("/releases", "f", RELEASE, "old", 201), {"release": RELEASE})
+        old = self.request("/deployments/A/scans", "s", SCAN, "old")["deployment"]
+        self.assertEqual(old["packages"], SCAN["packages"])
+        current = self.request("/deployments/A", "o")["deployment"]
+        self.assertEqual(current["packages"][0]["ecosystem"], "plain")
+        self.request("/yanks", "f", dict(RELEASE, day=2), "yank")
+        self.request("/deployments/A/scans", "s", SCAN, "new")
+
+    def test_freezes_yanks_grouped_slots_and_recovery(self):
+        release = dict(RELEASE, ecosystem="heron")
+        for version in ("1", "2", "3"):
+            self.request("/releases", "f", dict(release, version=version), version, 201)
+        yank = dict(release, version="3.0")
+        self.request("/yanks", "o", yank, "y", 403)
+        self.request("/yanks", "f", yank, expected=422)
+        self.assertEqual(self.request("/yanks", "f", yank, "y")["yank"]["version"], "3")
+        self.request("/advisories", "f", dict(ADVISORY, ecosystem="heron"), "v", 201)
+        for did in ("A", "B"):
+            scan = dict(SCAN, packages=[dict(package="lib", ecosystem="heron", version="1.0")])
+            self.request("/deployments/"+did+"/scans", "s", scan, did)
+        freeze = {"deployment_id": "A", "day": 2, "from": 7, "until": 14}
+        self.request("/freezes", "u", freeze, "x", 404)
+        self.request("/freezes", "t", freeze, "x", 201)
+        archive = self.request("/_test/export", None)
+        self.request("/_test/reset", None, RESET, expected=204)
+        self.request("/_test/import", None, archive, expected=204)
+        self.stop(self.process)
+        self.start()
+        self.request("/freezes", "t", freeze, "x", 201)
+        self.assertEqual(self.request("/yanks", "f", yank, "y")["yank"]["version"], "3")
+        again = self.request("/yanks", "f", dict(yank, day=2), "again", 409)
+        self.assertEqual(again["error"]["code"], "already_yanked")
+        for day, expected in [(7, ["B"]), (14, ["B"]), (21, ["A", "B"])]:
+            plan = self.request("/plans", "o", dict(day=day, slots=1), str(day), 201)
+            self.assertEqual(sorted((u["deployment_id"], u["version"]) for u in plan["plan"]["upgrades"]),
+                             [(did, "2") for did in expected])
+        scan = dict(day=21, packages=[dict(package="lib", ecosystem="heron", version="3.00")])
+        self.request("/deployments/B/scans", "s", scan, "zero", 422)
+        scan["packages"][0]["version"] = "3.0.0"
+        self.request("/deployments/B/scans", "s", scan, "yanked")
 
     def test_restart_rotation_transfer_and_refusal(self):
         path = "/deployments/A/scans"
@@ -159,4 +257,4 @@ class AtomicityTest(unittest.TestCase):
             dispatch(*request)
         self.assertEqual(store.state, reset(RESET))
         store.db.execute("DROP TRIGGER fault")
-        self.assertEqual(dispatch(*request), (201, {"release": RELEASE}))
+        self.assertEqual(dispatch(*request), (201, {"release": dict(RELEASE, ecosystem="plain")}))

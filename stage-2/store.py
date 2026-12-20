@@ -13,7 +13,22 @@ def encode(value):
 
 def empty_state():
     return dict(day=0, credentials={}, tokens={}, deployments={}, releases={},
-                advisories={}, opened={}, plans={})
+                advisories={}, opened={}, plans={}, yanked={}, freezes={})
+
+
+def upgrade_plain(state):
+    """Upgrade current records only. Completed responses keep their original shape."""
+    if state.keys() != empty_state().keys() - {"yanked", "freezes"}:
+        raise ValueError
+    state.update(yanked={}, freezes={})
+    for advisory in state["advisories"].values():
+        advisory["ecosystem"] = "plain"
+    for deployment in state["deployments"].values():
+        for item in deployment["packages"]:
+            item["ecosystem"] = "plain"
+    for plan in state["plans"].values():
+        for item in plan["upgrades"]:
+            item["ecosystem"] = "plain"
 
 
 class Store:
@@ -78,17 +93,19 @@ class Store:
         lines = [encode(self.state)]
         lines.extend(encode(name) + b" " + value for name, value in rows)
         data = base64.b64encode(zlib.compress(b"\n".join(lines), 1)).decode()
-        return {"format": "exposure-1", "data": data, "sha256": hashlib.sha256(data.encode()).hexdigest()}
+        return {"format": "exposure-2", "data": data, "sha256": hashlib.sha256(data.encode()).hexdigest()}
 
     def restore(self, doc):
         if (not isinstance(doc, dict) or doc.keys() != {"format", "data", "sha256"}
-                or doc["format"] != "exposure-1" or not isinstance(doc["data"], str)
+                or doc["format"] not in ("exposure-1", "exposure-2") or not isinstance(doc["data"], str)
                 or hashlib.sha256(doc["data"].encode()).hexdigest() != doc["sha256"]):
             raise ValueError
         try:
             raw = zlib.decompress(base64.b64decode(doc["data"], validate=True))
             lines = iter(raw.splitlines())
             state = json.loads(next(lines))
+            if doc["format"] == "exposure-1":
+                upgrade_plain(state)
             if state.keys() != empty_state().keys() or type(state["day"]) is not int:
                 raise ValueError
             if any(not isinstance(v, dict) for k, v in state.items() if k != "day"):
@@ -108,6 +125,6 @@ class Store:
                     yield name, value
 
             self.replace(state, records())
-        except (zlib.error, StopIteration, AttributeError, TypeError,
+        except (zlib.error, StopIteration, AttributeError, TypeError, KeyError,
                 sqlite3.IntegrityError) as exc:
             raise ValueError from exc

@@ -7,7 +7,8 @@ from urllib.parse import parse_qs, unquote
 
 import fleet
 from store import empty_state, encode
-from validation import valid_id, validate, version_key
+from validation import valid_id, validate
+from versions import ECOSYSTEMS, package_key, version_key
 
 
 ROUTES = {
@@ -17,6 +18,8 @@ ROUTES = {
     ("POST", "/_test/reset"): ("reset", ()),
     ("POST", "/tokens"): ("tokens", ("ops",)),
     ("POST", "/releases"): ("releases", ("feed",)),
+    ("POST", "/yanks"): ("yanks", ("feed",)),
+    ("POST", "/freezes"): ("freezes", ("ops", "team")),
     ("POST", "/advisories"): ("advisories", ("feed",)),
     ("POST", "/advisories/{id}/exploited"): ("exploited", ("feed",)),
     ("POST", "/deployments/{id}/scans"): ("scans", ("scanner",)),
@@ -106,29 +109,49 @@ def read(state, kind, target, team, query):
     limit = fields.get("limit", ["100"])[0].lstrip("0")
     if not re.fullmatch("[0-9]{1,3}", limit) or int(limit) > 500:
         return INVALID
-    return 200, fleet.exposures(state, team or None, did, after, int(limit))
+    ecosystem = fields.get("ecosystem", [None])[0]
+    if ecosystem is not None and ecosystem not in ECOSYSTEMS:
+        return INVALID
+    return 200, fleet.exposures(state, team or None, did, after, int(limit), ecosystem)
+
+
+def released_as(state, item):
+    """Resolve a scan or feed version to the exact release spelling."""
+    ecosystem = item["ecosystem"]
+    key = version_key(item["version"], ecosystem)
+    for text in state["releases"].get(package_key(item), ()):
+        if version_key(text, ecosystem) == key:
+            return text
+    return None
 
 
 def check_plan(state, day, slots, upgrades):
     """Check the planner's result against the current scan and release catalogue."""
-    used = set()
+    used, groups = set(), set()
     for item in upgrades:
-        did, package, version = item["deployment_id"], item["package"], item["version"]
+        did, package, version = item["deployment_id"], package_key(item), item["version"]
+        ecosystem = item["ecosystem"]
         dep = state["deployments"][did]
-        current = next((p["version"] for p in dep["packages"] if p["package"] == package), None)
-        if (day % 7 not in dep["windows"] or current is None
+        current = next((p["version"] for p in dep["packages"] if package_key(p) == package), None)
+        key = version_key(version, ecosystem)
+        groups.add((package, key, did if ecosystem == "plain" else None))
+        if (day % 7 not in dep["windows"] or fleet.frozen(state, did, day) or current is None
                 or version not in state["releases"][package]
-                or version_key(version) <= version_key(current)
-                or (did, package) in used or len(used) >= slots):
+                or version in state["yanked"].get(package, ())
+                or key <= version_key(current, ecosystem)
+                or (did, package) in used or len(groups) > slots):
             raise RuntimeError("Invalid upgrade from planner")
         used.add((did, package))
 
 
-def apply(state, kind, target, body, changes):
+def apply(state, kind, target, body, changes, team):
     """Check state conflicts before modifying anything. Track each dirty record."""
     day = body["day"]
     if day < state["day"]:
         return error("stale_time")
+    # Normalize only after fingerprinting the original request for retries.
+    if kind in ("releases", "yanks", "advisories"):
+        body.setdefault("ecosystem", "plain")
     if kind == "tokens":
         caller = body["role"] if "role" in body else "team/" + body["team_id"]
         if caller not in state["credentials"]:
@@ -140,13 +163,29 @@ def apply(state, kind, target, body, changes):
         changes.extend([("credentials", caller), ("tokens", token)])
         result = 200, {"token": {k: v for k, v in body.items() if k != "token"}}
     elif kind == "releases":
-        package = body["package"]
-        versions = state["releases"].setdefault(package, [])
-        if body["version"] in versions:
+        package = package_key(body)
+        if released_as(state, body) is not None:
             return error("already_released")
-        versions.append(body["version"])
+        state["releases"].setdefault(package, []).append(body["version"])
         changes.append(("releases", package))
         result = 201, {"release": body}
+    elif kind == "yanks":
+        package = package_key(body)
+        version = released_as(state, body)
+        if version is None:
+            return error("unknown_release")
+        if version in state["yanked"].get(package, ()):
+            return error("already_yanked")
+        state["yanked"].setdefault(package, []).append(version)
+        changes.append(("yanked", package))
+        result = 200, {"yank": dict(body, version=version)}
+    elif kind == "freezes":
+        did = body["deployment_id"]
+        if not visible(state, did, team):
+            return MISSING
+        state["freezes"].setdefault(did, []).append(body)
+        changes.append(("freezes", did))
+        result = 201, {"freeze": body}
     elif kind == "advisories":
         aid = body["advisory_id"]
         if aid in state["advisories"]:
@@ -169,10 +208,11 @@ def apply(state, kind, target, body, changes):
     elif kind in ("scans", "changes"):
         dep = state["deployments"][target]
         if kind == "scans":
-            if any(item["version"] not in state["releases"].get(item["package"], ())
-                   for item in body["packages"]):
-                return error("unknown_release")
-            dep["packages"] = sorted(body["packages"], key=lambda item: item["package"])
+            for item in body["packages"]:
+                item.setdefault("ecosystem", "plain")
+                if released_as(state, item) is None:
+                    return error("unknown_release")
+            dep["packages"] = sorted(body["packages"], key=lambda p: (p["ecosystem"], p["package"]))
             dep["last_scan_day"] = day
             state["day"] = day
             fleet.refresh(state, target)
@@ -260,7 +300,7 @@ def dispatch(store, method, url, headers, raw):
 
     changes = []
     try:
-        status, answer = failure or apply(state, kind, target, body, changes)
+        status, answer = failure or apply(state, kind, target, body, changes, team)
         store.commit(changes, name, [fingerprint, status, answer])
     except Exception:
         store.reload()

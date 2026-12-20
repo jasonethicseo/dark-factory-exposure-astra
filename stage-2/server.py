@@ -4,6 +4,7 @@ import os
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from service import dispatch, error
 from store import Store, encode
@@ -56,17 +57,22 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, OverflowError):
             self.close_connection = True
             raw = b""
+        content_type = "application/json"
         try:
-            with self.server.lock:
-                status, result = dispatch(self.server.store, self.command, self.path, self.headers, raw)
-                data = b"" if status == 204 else encode(result)
+            if self.command == "GET" and self.path.partition("?")[0] == "/dashboard":
+                data = Path(__file__).with_name("dashboard.html").read_bytes()
+                status, content_type = 200, "text/html; charset=utf-8"
+            else:
+                with self.server.lock:
+                    status, result = dispatch(self.server.store, self.command, self.path, self.headers, raw)
+                    data = b"" if status == 204 else encode(result)
         except Exception as exc:
             print("Request failed:", type(exc).__name__, flush=True)
             status, result = error("internal_error", 500)
             data = encode(result)
         self.send_response(status)
         if status != 204:
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         if self.close_connection:
