@@ -1,0 +1,24 @@
+{
+  "workspace": "/Users/seojaeyeong/band-work/exposure-gpta-result",
+  "sessions": 4,
+  "models": {
+    "gpt-6.3-astra": {
+      "input": 657971,
+      "cache_write": 0,
+      "cache_read": 46398437,
+      "output": 150009,
+      "first": "2026-12-20T11:14:31.912Z",
+      "last": "2026-12-20T12:52:01.327Z",
+      "sessions": 3
+    },
+    "claude-opus-5-5": {
+      "input": 312,
+      "cache_write": 451229,
+      "cache_read": 24653895,
+      "output": 216904,
+      "first": "2026-12-20T11:16:23.507Z",
+      "last": "2026-12-20T12:50:10.846Z",
+      "sessions": 1
+    }
+  }
+}
