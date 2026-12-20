@@ -2,11 +2,11 @@
 
 import re
 
+from versions import ECOSYSTEMS, package_key, version_key
+
 
 _ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-_PART = r"(?:0|[1-9][0-9]{0,8})"
-_VERSION = re.compile(rf"{_PART}\.{_PART}\.{_PART}")
 
 
 def valid_id(value):
@@ -16,11 +16,6 @@ def valid_id(value):
 def _require(ok):
     if not ok:
         raise ValueError("Invalid request field")
-
-
-def version_key(value):
-    _require(isinstance(value, str) and _VERSION.fullmatch(value))
-    return tuple(map(int, value.split(".")))
 
 
 def _fields(obj, required, optional=()):
@@ -81,13 +76,17 @@ def _reset(obj):
         _settings(dep)
 
 
-def _package(value):
+def _package(obj):
+    value = obj["package"]
     _require(isinstance(value, str) and _PACKAGE.fullmatch(value))
+    ecosystem = obj.get("ecosystem", "plain")
+    _require(ecosystem in ECOSYSTEMS)
+    return ecosystem
 
 
 def _advisory(obj):
-    _fields(obj, {"day", "package", "advisory_id", "severity", "likelihood", "ranges"})
-    _package(obj["package"])
+    _fields(obj, {"day", "package", "advisory_id", "severity", "likelihood", "ranges"}, {"ecosystem"})
+    ecosystem = _package(obj)
     _require(valid_id(obj["advisory_id"]))
     _integer(obj["severity"], 0, 100)
     _integer(obj["likelihood"], 0, 1000)
@@ -96,8 +95,8 @@ def _advisory(obj):
     for interval in ranges:
         _fields(interval, {"introduced", "fixed"})
         start, end = interval["introduced"], interval["fixed"]
-        lower = None if start is None else version_key(start)
-        upper = None if end is None else version_key(end)
+        lower = None if start is None else version_key(start, ecosystem)
+        upper = None if end is None else version_key(end, ecosystem)
         _require(lower is None or upper is None or lower < upper)
 
 
@@ -115,10 +114,14 @@ def validate(kind, body):
             _require(body["role"] in ("feed", "scanner"))
         else:
             _require(valid_id(body["team_id"]))
-    elif kind == "releases":
-        _fields(body, {"day", "package", "version"})
-        _package(body["package"])
-        version_key(body["version"])
+    elif kind in ("releases", "yanks"):
+        _fields(body, {"day", "package", "version"}, {"ecosystem"})
+        version_key(body["version"], _package(body))
+    elif kind == "freezes":
+        _fields(body, {"day", "deployment_id", "from", "until"})
+        _require(valid_id(body["deployment_id"]))
+        _integer(body["from"], body["day"])
+        _integer(body["until"], body["from"])
     elif kind == "advisories":
         _advisory(body)
     elif kind == "exploited":
@@ -127,10 +130,9 @@ def validate(kind, body):
         _fields(body, {"day", "packages"})
         seen = set()
         for item in _list(body["packages"]):
-            _fields(item, {"package", "version"})
-            _package(item["package"])
-            _distinct_add(seen, item["package"])
-            version_key(item["version"])
+            _fields(item, {"package", "version"}, {"ecosystem"})
+            version_key(item["version"], _package(item))
+            _distinct_add(seen, package_key(item))
     elif kind == "changes":
         _fields(body, {"day"}, {"criticality", "windows"})
         _require(len(body) > 1)

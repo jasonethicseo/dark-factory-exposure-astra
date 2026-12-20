@@ -2,20 +2,25 @@
 
 from bisect import bisect_left
 from collections import defaultdict
-from functools import lru_cache
+from functools import partial
 
-from validation import version_key
+from versions import package_key, version_key
 
 
-# Only cache parsing, never a result tied to a particular fleet or publication.
-_version = lru_cache(maxsize=16384)(version_key)
+def _installed_key(item):
+    return version_key(item["version"], item.get("ecosystem", "plain"))
+
+
+def frozen(s, did, day):
+    return any(f["from"] <= day <= f["until"] for f in s.get("freezes", {}).get(did, ()))
 
 
 def _affected(advisory, version):
+    ecosystem = advisory.get("ecosystem", "plain")
     for interval in advisory["ranges"]:
         start, end = interval["introduced"], interval["fixed"]
-        if (start is None or _version(start) <= version) and (
-            end is None or version < _version(end)
+        if (start is None or version_key(start, ecosystem) <= version) and (
+            end is None or version < version_key(end, ecosystem)
         ):
             return True
     return False
@@ -28,8 +33,8 @@ def refresh(s, deployment_id=None, advisory_id=None):
         advisory = s["advisories"][advisory_id]
         for did, dep in s["deployments"].items():
             for item in dep["packages"]:
-                if item["package"] == advisory["package"]:
-                    if _affected(advisory, _version(item["version"])):
+                if package_key(item) == package_key(advisory):
+                    if _affected(advisory, _installed_key(item)):
                         s["opened"].setdefault(did, {}).setdefault(advisory_id, s["day"])
                     break
         return
@@ -37,13 +42,13 @@ def refresh(s, deployment_id=None, advisory_id=None):
     ids = s["deployments"] if deployment_id is None else (deployment_id,)
     for did in ids:
         packages = s["deployments"][did]["packages"]
-        running = {item["package"]: _version(item["version"]) for item in packages}
+        running = {package_key(item): _installed_key(item) for item in packages}
         previous = s["opened"].get(did, {})
         # Moving between two affected versions preserves the original opening,
         # even when they belong to separate ranges of the same advisory.
         current = {}
         for aid, advisory in s["advisories"].items():
-            version = running.get(advisory["package"])
+            version = running.get(package_key(advisory))
             if version is not None and _affected(advisory, version):
                 current[aid] = previous.get(aid, s["day"])
         s["opened"][did] = current
@@ -78,7 +83,7 @@ def summary(s):
                 exploited_open=exploited, risk=risk)
 
 
-def exposures(s, team_id, deployment_id, after, limit):
+def exposures(s, team_id, deployment_id, after, limit, ecosystem=None):
     """Return one page after the exclusive pair of IDs, within caller scope."""
     cursor = tuple(after.split("/")) if after is not None else ("", "")
     ids = sorted(s["opened"]) if deployment_id is None else (deployment_id,)
@@ -88,18 +93,21 @@ def exposures(s, team_id, deployment_id, after, limit):
         if did < cursor[0] or (team_id is not None and dep["team_id"] != team_id):
             continue
         opened = s["opened"].get(did, {})
-        running = {item["package"]: item["version"] for item in dep["packages"]}
+        running = {package_key(item): item["version"] for item in dep["packages"]}
         for aid in sorted(opened):
             if (did, aid) <= cursor:
                 continue
+            advisory = s["advisories"][aid]
+            eco = advisory.get("ecosystem", "plain")
+            if ecosystem is not None and eco != ecosystem:
+                continue
             if len(rows) == limit:
                 return {"exposures": rows, "has_more": True}
-            advisory = s["advisories"][aid]
             package = advisory["package"]
             deadline = opened[aid] + _grace(advisory["severity"])
             rows.append({
                 "deployment_id": did, "advisory_id": aid, "package": package,
-                "version": running[package], "opened_day": opened[aid],
+                "ecosystem": eco, "version": running[package_key(advisory)], "opened_day": opened[aid],
                 "fix_by": deadline, "exploited": advisory["exploited_day"] is not None,
                 "overdue": s["day"] > deadline,
             })
@@ -113,15 +121,18 @@ def _release_events(releases, advisories):
     stops at lo - 1. Union overlapping intervals per advisory before emitting
     changes so no advisory can count twice. Share this work across deployments.
     """
-    versions = sorted(releases, key=_version)
-    keys = list(map(_version, versions))
+    order = partial(version_key, ecosystem=advisories[0].get("ecosystem", "plain"))
+    versions = sorted(releases, key=order)
+    if not versions:
+        return []
+    keys = list(map(order, versions))
     events = {len(keys) - 1: []}
     for advisory in advisories:
         intervals = []
         for interval in advisory["ranges"]:
             start, end = interval["introduced"], interval["fixed"]
-            lo = 0 if start is None else bisect_left(keys, _version(start))
-            hi = len(keys) if end is None else bisect_left(keys, _version(end))
+            lo = 0 if start is None else bisect_left(keys, order(start))
+            hi = len(keys) if end is None else bisect_left(keys, order(end))
             if lo < hi:
                 intervals.append((lo, hi))
         merged = []
@@ -136,7 +147,7 @@ def _release_events(releases, advisories):
             events.setdefault(hi - 1, []).append((aid, 1))
             if lo:
                 events.setdefault(lo - 1, []).append((aid, -1))
-    return [(versions[i], events[i]) for i in sorted(events, reverse=True)]
+    return [(keys[i], versions[i], events[i]) for i in sorted(events, reverse=True)]
 
 
 def _projected_cost(advisory, start, day, horizon):
@@ -166,8 +177,8 @@ def _best_upgrade(current, opened, day, horizon, advisories, events):
 
     best = None
     residual = remaining = affected = 0
-    for version, changes in events:
-        if _version(version) <= current:
+    for key, version, changes in events:
+        if key <= current:
             break
         for aid, delta in changes:
             residual += delta * costs[aid]
@@ -191,42 +202,55 @@ def plan(s, day, slots):
         return []
     groups = defaultdict(list)
     for advisory in s["advisories"].values():
-        groups[advisory["package"]].append(advisory)
+        groups[package_key(advisory)].append(advisory)
     events = {}
     targets = {}
-    candidates = []
+    bundles = defaultdict(list)
     for did, opened in s["opened"].items():
         dep = s["deployments"][did]
-        if not opened or day % 7 not in dep["windows"]:
+        if not opened or day % 7 not in dep["windows"] or frozen(s, did, day):
             continue
         # Delaying until the next available window incurs at least this gap.
         gap = min((weekday - day) % 7 or 7 for weekday in dep["windows"])
         exposed = defaultdict(dict)
         for aid, start in opened.items():
-            exposed[s["advisories"][aid]["package"]][aid] = start
+            exposed[package_key(s["advisories"][aid])][aid] = start
         for item in dep["packages"]:
-            package = item["package"]
+            package = package_key(item)
             if package not in exposed:
                 continue
             if package not in events:
-                events[package] = _release_events(s["releases"][package], groups[package])
+                yanked = set(s.get("yanked", {}).get(package, ()))
+                releases = (v for v in s["releases"][package] if v not in yanked)
+                events[package] = _release_events(releases, groups[package])
             # Identical installations often share exposure histories. Within
             # this plan criticality scales the gain but cannot change the target.
             history = exposed[package]
             key = package, item["version"], gap, frozenset(history.items())
             if key not in targets:
                 targets[key] = _best_upgrade(
-                    _version(item["version"]), history, day, gap,
+                    _installed_key(item), history, day, gap,
                     groups[package], events[package],
                 )
             best = targets[key]
             if best is not None:
                 (gain, count), version = best
-                candidates.append((-gain * dep["criticality"], -count, did, package, version))
+                eco = item.get("ecosystem", "plain")
+                slot = (package, version, did if eco == "plain" else "")
+                upgrade = dict(deployment_id=did, ecosystem=eco,
+                               package=item["package"], version=version)
+                bundles[slot].append((gain * dep["criticality"], count, upgrade))
 
-    # Even a zero or negative net gain is required if it closes an exposure
-    # and capacity remains (§1 rule 4).
-    return [
-        {"deployment_id": did, "package": package, "version": version}
-        for _, _, did, package, version in sorted(candidates)[:slots]
-    ]
+    # Sharing is free for beneficial upgrades to the same release. Avoid
+    # adding regressions to such a group. If the only remaining choices
+    # increase risk, one closure per remaining slot still satisfies rule 4.
+    choices = []
+    for slot, members in bundles.items():
+        selected = [m for m in members if m[0] >= 0]
+        if not selected:
+            selected = [max(members, key=lambda m: (m[0], m[1], m[2]["deployment_id"]))]
+        gain = sum(m[0] for m in selected)
+        count = sum(m[1] for m in selected)
+        upgrades = sorted((m[2] for m in selected), key=lambda u: u["deployment_id"])
+        choices.append((-gain, -count, slot, upgrades))
+    return [upgrade for *_, group in sorted(choices)[:slots] for upgrade in group]

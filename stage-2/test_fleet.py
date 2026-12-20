@@ -47,7 +47,7 @@ class FleetTest(unittest.TestCase):
         self.s["deployments"]["d"]["criticality"] = 5
         self.s["advisories"]["A"]["exploited_day"] = 11
         self.assertEqual(fleet.exposures(self.s, None, "d", None, 1), {
-            "exposures": [dict(deployment_id="d", advisory_id="A", package="lib",
+            "exposures": [dict(deployment_id="d", advisory_id="A", package="lib", ecosystem="plain",
                                version="2.0.0", opened_day=4, fix_by=11,
                                exploited=True, overdue=False)],
             "has_more": False,
@@ -98,7 +98,7 @@ class FleetTest(unittest.TestCase):
         self.s["releases"]["lib"].extend(["2.0.0", "1.11.0", "1.10.0"])
         self.s["releases"]["app"].append("2.0.0")
         original = copy.deepcopy(self.s)
-        expected = [dict(deployment_id="z", package="lib", version="1.11.0")]
+        expected = [dict(deployment_id="z", ecosystem="plain", package="lib", version="1.11.0")]
         self.assertEqual(fleet.plan(self.s, 0, 1), expected)
         restored = json.loads(json.dumps(self.s, sort_keys=True))
         self.assertEqual(fleet.plan(restored, 0, 1), expected)
@@ -117,7 +117,7 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(fleet.plan(self.s, 0, 0), [])
         self.assertEqual(fleet.plan(self.s, 1, 10), [])
         self.assertEqual(fleet.plan(self.s, 7, 10), [
-            dict(deployment_id="d", package=p, version="2.0.0") for p in ("lib", "app")
+            dict(deployment_id="d", ecosystem="plain", package=p, version="2.0.0") for p in ("lib", "app")
         ])
 
     def test_next_window_and_imminent_deadline(self):
@@ -176,5 +176,5 @@ class FleetTest(unittest.TestCase):
             expected = []
             if legal:
                 target = version(min(legal, key=rank))
-                expected.append(dict(deployment_id="d", package="lib", version=target))
+                expected.append(dict(deployment_id="d", ecosystem="plain", package="lib", version=target))
             self.assertEqual(fleet.plan(self.s, 0, 1), expected, case)
