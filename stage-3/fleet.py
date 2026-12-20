@@ -126,6 +126,8 @@ def _release_events(releases, advisories):
     stops at lo - 1. Union overlapping intervals per advisory before emitting
     changes so no advisory can count twice. Share this work across deployments.
     """
+    if not advisories:
+        return []
     order = partial(version_key, ecosystem=advisories[0].get("ecosystem", "plain"))
     versions = sorted(releases, key=order)
     if not versions:
@@ -207,7 +209,7 @@ def plan(s, day, slots):
         return []
     if s.get("requires"):
         import planner
-        return planner.plan(s, day, slots, frozen=frozen, affected=_affected,
+        return planner.plan(s, day, slots, frozen=frozen, release_events=_release_events,
                             projected_cost=_projected_cost)
     groups = defaultdict(list)
     for advisory in s["advisories"].values():
