@@ -10,7 +10,7 @@ import fleet
 
 class FleetTest(unittest.TestCase):
     def setUp(self):
-        self.s = dict(day=0, deployments={}, advisories={}, opened={}, releases={})
+        self.s = dict(day=0, deployments={}, advisories={}, opened={}, releases={}, requires={})
 
     def deploy(self, did, team="ops-team", criticality=1, windows=(0,), **packages):
         self.s["deployments"][did] = dict(
@@ -49,7 +49,7 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(fleet.exposures(self.s, None, "d", None, 1), {
             "exposures": [dict(deployment_id="d", advisory_id="A", package="lib", ecosystem="plain",
                                version="2.0.0", via=["lib"], opened_day=4, fix_by=11,
-                               exploited=True, overdue=False)],
+                               exploited=True, overdue=False, accepted_until=None)],
             "has_more": False,
         })
         self.assertEqual(fleet.summary(self.s)["risk"], 4500)
@@ -138,6 +138,57 @@ class FleetTest(unittest.TestCase):
         for versions in self.s["releases"].values():
             versions.append("2.0.0")
         self.assertEqual(fleet.plan(self.s, 0, 1)[0]["package"], "lib")
+
+    def test_amendment_close_reopen_and_withdrawal(self):
+        self.deploy("d", lib="1.0.0")
+        self.publish("A", 35)
+        adv = self.s["advisories"]["A"]
+        self.s["day"] = 10
+        adv["severity"] = 90
+        self.assertEqual(fleet.refresh(self.s, advisory_id="A"), set())
+        self.assertEqual(fleet.summary(self.s)["risk"], 450)
+        adv["ranges"] = [dict(introduced="1.1.0", fixed=None)]
+        self.assertEqual(fleet.refresh(self.s, advisory_id="A"), {"d"})
+        self.assertFalse(self.s["opened"]["d"])
+        adv["ranges"] = [dict(introduced=None, fixed=None)]
+        self.assertEqual(fleet.refresh(self.s, advisory_id="A"), {"d"})
+        self.assertEqual(self.s["opened"]["d"]["A"], 10)
+        self.assertEqual(fleet.summary(self.s)["risk"], 90)
+        adv["withdrawn_day"] = 10
+        self.assertEqual(fleet.refresh(self.s, advisory_id="A"), {"d"})
+        self.scan("d", lib="2.0.0")
+        self.assertEqual(fleet.summary(self.s)["open_exposures"], 0)
+
+    def test_overlapping_acceptances_count_exposures_but_suppress_loss(self):
+        self.deploy("d", lib="1.0.0", windows=range(7))
+        self.publish("A", 90)
+        self.s["advisories"]["A"]["exploited_day"] = 8
+        self.s["acceptances"] = {"d": {"A": [
+            {"from": 8, "until": 12}, {"from": 10, "until": 11},
+            {"from": 11, "until": 14}]}}
+        self.s["releases"]["lib"].append("2.0.0")
+        for day, until in [(7, None), (8, 12), (10, 12), (11, 14), (14, 14), (15, None)]:
+            self.s["day"] = day
+            row, = fleet.exposures(self.s, None, None, None, 10)["exposures"]
+            self.assertEqual(row["accepted_until"], until)
+            self.assertEqual(row["overdue"], day == 15)
+            self.assertEqual(row["fix_by"], 7)
+            self.assertEqual(fleet.summary(self.s), {
+                "day": day, "open_exposures": 1, "overdue": int(day == 15),
+                "exploited_open": int(day >= 8), "risk": {7: 90, 15: 4500}.get(day, 0),
+            })
+            self.assertEqual(len(fleet.plan(self.s, day, 1)), int(until is None))
+            self.assertEqual(self.s["opened"]["d"], {"A": 0})
+
+    def test_zero_day_acceptance_and_planning_after_failed_upgrade(self):
+        self.deploy("d", lib="1.0.0", windows=range(7))
+        self.publish("A", 100)
+        self.s["acceptances"] = {"d": {"A": [{"from": 0, "until": 0}]}}
+        self.s["releases"]["lib"].append("2.0.0")
+        self.assertEqual(fleet.plan(self.s, 0, 2), [])
+        self.assertEqual(fleet.summary(self.s)["risk"], 0)
+        self.assertEqual(fleet.plan(self.s, 1, 1), fleet.plan(self.s, 2, 1))
+        self.assertEqual(len(fleet.plan(self.s, 2, 1)), 1)
 
     def test_release_sweep_matches_exhaustive_enumeration(self):
         # With all exposures new and no flags or likelihood, the least risky

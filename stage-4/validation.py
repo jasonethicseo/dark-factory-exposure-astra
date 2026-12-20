@@ -112,13 +112,17 @@ def _advisory(obj):
     _require(valid_id(obj["advisory_id"]))
     _integer(obj["severity"], 0, 100)
     _integer(obj["likelihood"], 0, 1000)
-    ranges = _list(obj["ranges"])
+    _ranges(obj["ranges"], ecosystem)
+
+
+def _ranges(value, ecosystem):
+    ranges = _list(value)
     _require(1 <= len(ranges) <= 10)
     for interval in ranges:
         _range(interval, ecosystem)
 
 
-def validate(kind, body):
+def validate(kind, body, ecosystem="plain"):
     """Raise ValueError on schema failure, without mutating or normalizing the body."""
     if kind == "reset":
         return _reset(body)
@@ -144,8 +148,23 @@ def validate(kind, body):
         _integer(body["until"], body["from"])
     elif kind == "advisories":
         _advisory(body)
-    elif kind == "exploited":
+    elif kind == "amendments":
+        _fields(body, {"day"}, {"ranges", "severity"})
+        _require(len(body) > 1)
+        if "ranges" in body:
+            _ranges(body["ranges"], ecosystem)
+        if "severity" in body:
+            _integer(body["severity"], 0, 100)
+    elif kind == "withdrawal":
         _fields(body, {"day"})
+    elif kind == "exploited":
+        _fields(body, {"day"}, {"since"})
+        if "since" in body:
+            _integer(body["since"], 0, body["day"])
+    elif kind == "acceptances":
+        _fields(body, {"day", "deployment_id", "advisory_id", "until"})
+        _require(valid_id(body["deployment_id"]) and valid_id(body["advisory_id"]))
+        _integer(body["until"], body["day"])
     elif kind == "scans":
         _fields(body, {"day", "packages"})
         seen = set()

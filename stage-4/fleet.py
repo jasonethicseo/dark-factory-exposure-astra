@@ -17,6 +17,8 @@ def frozen(s, did, day):
 
 
 def _affected(advisory, version):
+    if advisory.get("withdrawn_day") is not None:
+        return False
     ecosystem = advisory.get("ecosystem", "plain")
     for interval in advisory["ranges"]:
         start, end = interval["introduced"], interval["fixed"]
@@ -28,19 +30,25 @@ def _affected(advisory, version):
 
 
 def refresh(s, deployment_id=None, advisory_id=None):
-    """Reconcile a replacement scan, a single publication, or the whole fleet."""
-    if advisory_id is not None:
-        # Publishing a new advisory can only add exposures.
-        advisory = s["advisories"][advisory_id]
-        for did, dep in s["deployments"].items():
-            for item in dep["packages"]:
-                if package_key(item) == package_key(advisory):
-                    if _affected(advisory, _installed_key(item)):
-                        s["opened"].setdefault(did, {}).setdefault(advisory_id, s["day"])
-                    break
-        return
-
+    """Reconcile at a single moment and return deployments with changed openings."""
+    changed = set()
     ids = s["deployments"] if deployment_id is None else (deployment_id,)
+    if advisory_id is not None:
+        advisory = s["advisories"][advisory_id]
+        package = package_key(advisory)
+        for did in ids:
+            packages = s["deployments"][did]["packages"]
+            item = next((p for p in packages if package_key(p) == package), None)
+            exposed = item is not None and _affected(advisory, _installed_key(item))
+            was_open = advisory_id in s["opened"].get(did, {})
+            if exposed != was_open:
+                changed.add(did)
+                if exposed:
+                    s["opened"].setdefault(did, {})[advisory_id] = s["day"]
+                else:
+                    del s["opened"][did][advisory_id]
+        return changed
+
     for did in ids:
         packages = s["deployments"][did]["packages"]
         running = {package_key(item): _installed_key(item) for item in packages}
@@ -52,7 +60,23 @@ def refresh(s, deployment_id=None, advisory_id=None):
             version = running.get(package_key(advisory))
             if version is not None and _affected(advisory, version):
                 current[aid] = previous.get(aid, s["day"])
+        if previous != current:
+            changed.add(did)
         s["opened"][did] = current
+    return changed
+
+
+def accepted_until(s, did, aid, day):
+    periods = s.get("acceptances", {}).get(did, {}).get(aid)
+    if not periods:
+        return None
+    return max((a["until"] for a in periods if a["from"] <= day <= a["until"]),
+               default=None)
+
+
+def _exploited(advisory, day):
+    since = advisory["exploited_day"]
+    return since is not None and since <= day
 
 
 def _grace(severity):
@@ -71,14 +95,17 @@ def summary(s):
     day = s["day"]
     for did, opened in s["opened"].items():
         criticality = s["deployments"][did]["criticality"]
+        accepted = s.get("acceptances", {}).get(did, {})
         count += len(opened)
         for aid, start in opened.items():
             advisory = s["advisories"][aid]
+            flagged = _exploited(advisory, day)
+            exploited += flagged
+            if aid in accepted and accepted_until(s, did, aid, day) is not None:
+                continue
             severity = advisory["severity"]
             late = day > start + _grace(severity)
-            flagged = advisory["exploited_day"] is not None
             overdue += late
-            exploited += flagged
             risk += criticality * severity * (10 if flagged else 1) * (5 if late else 1)
     return dict(day=day, open_exposures=count, overdue=overdue,
                 exploited_open=exploited, risk=risk)
@@ -109,12 +136,14 @@ def exposures(s, team_id, deployment_id, after, limit, ecosystem=None):
                 via = roots_by_package(s, dep["packages"])
             package = advisory["package"]
             deadline = opened[aid] + _grace(advisory["severity"])
+            until = accepted_until(s, did, aid, s["day"])
             rows.append({
                 "deployment_id": did, "advisory_id": aid, "package": package,
                 "via": via[package_key(advisory)],
                 "ecosystem": eco, "version": running[package_key(advisory)], "opened_day": opened[aid],
-                "fix_by": deadline, "exploited": advisory["exploited_day"] is not None,
-                "overdue": s["day"] > deadline,
+                "fix_by": deadline, "exploited": _exploited(advisory, s["day"]),
+                "accepted_until": until,
+                "overdue": until is None and s["day"] > deadline,
             })
     return {"exposures": rows, "has_more": False}
 
@@ -207,7 +236,16 @@ def plan(s, day, slots):
     """Independent releases can be ranked directly, others require joint planning."""
     if not slots:
         return []
-    if s.get("requires"):
+    # Never remove actual exposures when computing a temporary planning view.
+    active = {aid: adv for aid, adv in s["advisories"].items()
+              if adv.get("withdrawn_day") is None}
+    opened = s["opened"].copy()
+    for did, periods in s.get("acceptances", {}).items():
+        if did in opened:
+            opened[did] = {aid: start for aid, start in opened[did].items()
+                           if aid not in periods or accepted_until(s, did, aid, day) is None}
+    s = dict(s, opened=opened, advisories=active)
+    if s.get("requires") or s.get("acceptances"):
         import planner
         return planner.plan(s, day, slots, frozen=frozen, release_events=_release_events,
                             projected_cost=_projected_cost)

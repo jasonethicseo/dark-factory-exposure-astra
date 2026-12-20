@@ -7,6 +7,27 @@ from validation import validate, valid_id, version_key
 
 
 class ValidationTest(unittest.TestCase):
+    def test_revision_and_acceptance_fields(self):
+        valid = dict(day=0, deployment_id="d", advisory_id="a", until=0)
+        validate("acceptances", valid)
+        validate("amendments", dict(day=4, severity=0))
+        validate("amendments", dict(day=4, severity=100,
+                 ranges=[dict(introduced="1.0rc1", fixed="1")]), "heron")
+        validate("withdrawal", dict(day=2))
+        validate("exploited", dict(day=0, since=0))
+        for kind, bad in [
+            ("acceptances", dict(valid, day=1)), ("acceptances", dict(valid, until=True)),
+            ("acceptances", dict(valid, advisory_id=[])), ("acceptances", dict(valid, extra=0)),
+            ("exploited", dict(day=3, since=-1)), ("exploited", dict(day=3, since=4)),
+            ("exploited", dict(day=1, since=True)), ("withdrawal", dict(day=1, severity=1)),
+            ("amendments", dict(day=0)), ("amendments", dict(day=0, ranges=[])),
+            ("amendments", dict(day=0, severity=101)), ("amendments", dict(day=0, severity=False)),
+            ("amendments", dict(day=0, ranges=[dict(introduced="1.0", fixed="1.0.0")])),
+            ("amendments", dict(day=0, severity=50, likelihood=0)),
+        ]:
+            with self.subTest(kind=kind, bad=bad):
+                self.assertRaises(ValueError, validate, kind, bad, "heron")
+
     def setUp(self):
         self.bodies = {
             "reset": {
