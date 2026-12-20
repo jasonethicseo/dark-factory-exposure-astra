@@ -21,6 +21,9 @@ ROUTES = {
     ("POST", "/tokens"): ("tokens", ("ops",)),
     ("POST", "/releases"): ("releases", ("feed",)),
     ("POST", "/yanks"): ("yanks", ("feed",)),
+    ("POST", "/acceptances"): ("acceptances", ("ops", "team")),
+    ("POST", "/advisories/{id}/amendments"): ("amendments", ("feed",)),
+    ("POST", "/advisories/{id}/withdrawal"): ("withdrawal", ("feed",)),
     ("POST", "/freezes"): ("freezes", ("ops", "team")),
     ("POST", "/advisories"): ("advisories", ("feed",)),
     ("POST", "/advisories/{id}/exploited"): ("exploited", ("feed",)),
@@ -66,6 +69,7 @@ def reset(body):
         grant(state, "team/" + team["team_id"], team["token"])
     for dep in body["deployments"]:
         state["deployments"][dep["deployment_id"]] = dict(dep, packages=[], last_scan_day=None)
+    history.initialize(state)
     return state
 
 
@@ -96,13 +100,14 @@ def read(state, kind, target, team, query):
     fields = parse_qs(query, keep_blank_values=True)
     if kind in ("deployment", "summary"):
         try:
-            day = history.parse_day(state, fields.get("as_of"))
+            day, known = history.parse_dates(state, fields)
         except ValueError:
             return INVALID
         if kind == "deployment":
-            deployment, _ = history.lookup(state, target, day)
-            return 200, {"deployment": deployment}
-        return 200, fleet.summary(history.view(state, day))
+            if "known" in fields:
+                return INVALID
+            return 200, {"deployment": history.deployment(state, target, day)}
+        return 200, fleet.summary(history.view(state, day, known))
 
     if any(len(values) != 1 for values in fields.values()):
         return INVALID
@@ -121,10 +126,10 @@ def read(state, kind, target, team, query):
     if ecosystem is not None and ecosystem not in ECOSYSTEMS:
         return INVALID
     try:
-        day = history.parse_day(state, fields.get("as_of"))
+        day, known = history.parse_dates(state, fields)
     except ValueError:
         return INVALID
-    snapshot = history.view(state, day, did, team)
+    snapshot = history.view(state, day, known, did, team)
     return 200, fleet.exposures(snapshot, team or None, did, after, int(limit), ecosystem)
 
 
@@ -162,7 +167,10 @@ def check_plan(state, day, slots, upgrades):
 def apply(state, kind, target, body, changes, team):
     """Check state conflicts before modifying anything. Track each dirty record."""
     day = body["day"]
-    if day < state["day"]:
+    earliest = state["day"]
+    if kind == "scans":
+        earliest = max(state["history"]["epoch"], earliest - 14)
+    if day < earliest:
         return error("stale_time")
     # Normalize only after fingerprinting the original request for retries.
     if kind in ("releases", "yanks", "advisories"):
@@ -204,42 +212,62 @@ def apply(state, kind, target, body, changes, team):
         state["freezes"].setdefault(did, []).append(body)
         changes.append(("freezes", did))
         result = 201, {"freeze": body}
+    elif kind == "acceptances":
+        did, aid = body["deployment_id"], body["advisory_id"]
+        if not visible(state, did, team):
+            return MISSING
+        if aid not in state["opened"].get(did, {}):
+            return error("not_exposed")
+        acceptance = {"deployment_id": did, "advisory_id": aid, "from": day, "until": body["until"]}
+        state["acceptances"].setdefault(did, {}).setdefault(aid, []).append(acceptance)
+        changes.append(("acceptances", did))
+        result = 201, {"acceptance": acceptance}
     elif kind == "advisories":
         aid = body["advisory_id"]
         if aid in state["advisories"]:
             return error("already_exists")
-        advisory = dict(body, published_day=day, exploited_day=None)
+        advisory = dict(body, published_day=day, exploited_day=None, amended_day=None, withdrawn_day=None)
         del advisory["day"]
         state["advisories"][aid] = advisory
         changes.append(("advisories", aid))
-        state["day"] = day
-        fleet.refresh(state, advisory_id=aid)
-        changes.extend(("opened", did) for did, opened in state["opened"].items() if aid in opened)
+        history.revise(state, aid, day, changes)
         result = 201, {"advisory": advisory}
-    elif kind == "exploited":
+    elif kind in ("exploited", "amendments", "withdrawal"):
         advisory = state["advisories"][target]
-        if advisory["exploited_day"] is not None:
-            return error("already_exploited")
-        advisory["exploited_day"] = day
+        if advisory["withdrawn_day"] is not None:
+            return error("withdrawn")
+        if kind == "exploited":
+            since = body.get("since", day)
+            if since < advisory["published_day"]:
+                return error("before_publication")
+            if advisory["exploited_day"] is not None:
+                return error("already_exploited")
+            advisory["exploited_day"] = since
+            state["reported"][target] = day
+            changes.append(("reported", target))
+        else:
+            if kind == "withdrawal":
+                advisory["withdrawn_day"] = day
+            else:
+                advisory.update({k: v for k, v in body.items() if k != "day"})
+                advisory["amended_day"] = day
+            history.revise(state, target, day, changes)
         changes.append(("advisories", target))
         result = 200, {"advisory": advisory}
-    elif kind in ("scans", "changes"):
+    elif kind == "scans":
+        for item in body["packages"]:
+            item.setdefault("ecosystem", "plain")
+            if released_as(state, item) is None:
+                return error("unknown_release")
+        packages = sorted(body["packages"], key=lambda p: (p["ecosystem"], p["package"]))
+        history.scan(state, target, day, packages, changes)
+        result = 200, {"deployment": state["deployments"][target]}
+    elif kind == "changes":
         dep = state["deployments"][target]
-        if kind == "scans":
-            for item in body["packages"]:
-                item.setdefault("ecosystem", "plain")
-                if released_as(state, item) is None:
-                    return error("unknown_release")
-            history.remember(state, target, day, changes)
-            dep["packages"] = sorted(body["packages"], key=lambda p: (p["ecosystem"], p["package"]))
-            dep["last_scan_day"] = day
-            state["day"] = day
-            fleet.refresh(state, target)
-            changes.append(("opened", target))
-        else:
-            history.remember(state, target, day, changes)
-            dep.update({k: v for k, v in body.items() if k != "day"})
-        changes.append(("deployments", target))
+        settings = {k: v for k, v in body.items() if k != "day"}
+        state["settings"].setdefault(target, []).append([day, settings])
+        dep.update(settings)
+        changes.extend([("deployments", target), ("settings", target)])
         result = 200, {"deployment": dep}
     else:
         if str(day) in state["plans"]:
@@ -250,7 +278,7 @@ def apply(state, kind, target, body, changes, team):
         state["plans"][str(day)] = plan
         changes.append(("plans", str(day)))
         result = 201, {"plan": plan}
-    state["day"] = day
+    state["day"] = max(day, state["day"])
     return result
 
 
@@ -304,7 +332,13 @@ def dispatch(store, method, url, headers, raw):
     name = encode([caller, keys[0]]).decode()
     try:
         body = parse(raw)
-        validate(kind, body)
+        # A missing advisory has no ecosystem for range validation. Preserve
+        # the request fingerprint so its original 404 can still be replayed.
+        if not failure:
+            if kind == "amendments":
+                validate(kind, body, state["advisories"][target]["ecosystem"])
+            else:
+                validate(kind, body)
         fingerprint = hashlib.sha256(encode([kind, target, body])).hexdigest()
     except (ValueError, RecursionError):
         failure = failure or INVALID

@@ -16,7 +16,7 @@ from pathlib import Path
 from threading import Barrier
 
 from service import dispatch, reset
-from store import Store, encode
+from store import NEW_SECTIONS, Store, encode
 
 
 RESET = {
@@ -151,6 +151,8 @@ class HTTPTests(HTTPCase):
         # test also runs in a standalone checkout without earlier stage files.
         state = reset(RESET)
         del state["yanked"], state["freezes"]
+        for name in NEW_SECTIONS:
+            del state[name]
         del state["history"], state["before"], state["change_days"], state["requires"]
         state["releases"]["lib"] = ["1.0.0"]
         state["day"] = 2
@@ -176,6 +178,8 @@ class HTTPTests(HTTPCase):
 
     def test_stage_two_import_floor_survives_new_export_and_restart(self):
         state = reset(RESET)
+        for name in NEW_SECTIONS:
+            del state[name]
         del state["history"], state["before"], state["change_days"], state["requires"]
         state["day"] = 8
         state["releases"]["heron/lib"] = ["1.0"]
@@ -195,6 +199,46 @@ class HTTPTests(HTTPCase):
             self.request(path + "?as_of=7", "o", expected=422)
         self.assertEqual(self.request("/deployments/A?as_of=8", "t")["deployment"]["criticality"], 2)
         self.assertEqual(self.request("/releases", "f", release, "key", 201), {"release": release})
+
+    def test_stage_three_history_and_cutover(self):
+        # The predecessor saved the deployment before each day's first mutation.
+        state = reset(RESET)
+        for name in NEW_SECTIONS:
+            del state[name]
+        state["history"] = {"floor": 0}
+        state["day"] = 10
+        state["releases"]["lib"] = ["1.0.0"]
+        state["change_days"]["A"] = [2]
+        old = encode([state["deployments"]["A"], {}])
+        before = base64.b64encode(zlib.compress(old, 1)).decode()
+        state["deployments"]["A"].update(last_scan_day=2, packages=[
+            dict(SCAN["packages"][0], ecosystem="plain")])
+        record = dict(ADVISORY, ecosystem="plain", published_day=2, exploited_day=None)
+        del record["day"]
+        state["advisories"]["V"] = record
+        state["opened"]["A"] = {"V": 2}
+        digest = hashlib.sha256(encode(["advisories", None, ADVISORY])).hexdigest()
+        name = encode(["feed", "legacy"]).decode()
+        rows = [encode(["before", "A/2"]) + b" " + encode(before),
+                encode(["retry", name]) + b" " + encode([digest, 201, {"advisory": record}]),
+                encode(state)]
+        data = base64.b64encode(zlib.compress(b"\n".join(rows), 1)).decode()
+        doc = {"format": "exposure-3", "data": data, "sha256": hashlib.sha256(data.encode()).hexdigest()}
+        req = self.request
+        req("/_test/import", None, doc, expected=204)
+        req("/advisories/V/exploited", "f", {"day": 12, "since": 4}, "flag")
+        req("/deployments/A/scans", "s", dict(day=10, packages=[]), "boundary")
+        req("/_test/import", None, req("/_test/export", None), expected=204)
+        self.stop(self.process)
+        self.start()
+        self.assertEqual(req("/advisories", "f", ADVISORY, "legacy", 201), {"advisory": record})
+        req("/deployments/A/scans", "s", dict(SCAN, day=9), "old", 409)
+        req("/summary?as_of=4&known=9", "o", expected=422)
+        self.assertEqual(req("/summary?as_of=1", "o")["open_exposures"], 0)
+        self.assertEqual(req("/summary?as_of=4&known=10", "o")["risk"], 180)
+        self.assertEqual(req("/summary?as_of=4", "o")["risk"], 1800)
+        self.assertEqual(req("/summary?as_of=10", "o")["open_exposures"], 0)
+        self.assertEqual(req("/summary?as_of=10&known=10", "o")["open_exposures"], 1)
 
     def test_freezes_yanks_grouped_slots_and_recovery(self):
         release = dict(RELEASE, ecosystem="heron")

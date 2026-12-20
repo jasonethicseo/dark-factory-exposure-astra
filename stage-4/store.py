@@ -6,6 +6,11 @@ import json
 import sqlite3
 import zlib
 
+import history
+
+
+NEW_SECTIONS = {"baseline", "settings", "scans", "acceptances", "revisions", "reported"}
+
 
 def encode(value):
     return json.dumps(value, separators=(",", ":"), sort_keys=True, allow_nan=False).encode()
@@ -14,7 +19,8 @@ def encode(value):
 def empty_state():
     return dict(day=0, credentials={}, tokens={}, deployments={}, releases={},
                 advisories={}, opened={}, plans={}, yanked={}, freezes={}, requires={},
-                history={"floor": 0}, change_days={}, before={})
+                history={"floor": 0, "epoch": 0, "serial": 0}, change_days={}, before={},
+                **{name: {} for name in NEW_SECTIONS})
 
 
 def upgrade_plain(state):
@@ -48,7 +54,7 @@ class Archive:
         stream = self.stream.copy()
         tail = stream.compress(encode(dict(state, before={}))) + stream.flush()
         data = base64.b64encode(self.data + tail).decode()
-        return {"format": "exposure-3", "data": data, "sha256": hashlib.sha256(data.encode()).hexdigest()}
+        return {"format": "exposure-4", "data": data, "sha256": hashlib.sha256(data.encode()).hexdigest()}
 
 
 class Store:
@@ -128,28 +134,34 @@ class Store:
 
     def restore(self, doc):
         if (not isinstance(doc, dict) or doc.keys() != {"format", "data", "sha256"}
-                or doc["format"] not in ("exposure-1", "exposure-2", "exposure-3")
+                or doc["format"] not in ("exposure-1", "exposure-2", "exposure-3", "exposure-4")
                 or not isinstance(doc["data"], str)
                 or hashlib.sha256(doc["data"].encode()).hexdigest() != doc["sha256"]):
             raise ValueError
         try:
             raw = zlib.decompress(base64.b64decode(doc["data"], validate=True))
-            legacy = doc["format"] != "exposure-3"
+            legacy = doc["format"] in ("exposure-1", "exposure-2")
             lines = raw.splitlines()
             del raw
             state = json.loads(lines.pop(0 if legacy else -1))
             if doc["format"] == "exposure-1":
                 upgrade_plain(state)
-            if doc["format"] != "exposure-3":
-                if state.keys() != empty_state().keys() - {"requires", "history", "change_days", "before"}:
+            previous = empty_state().keys() - NEW_SECTIONS
+            if legacy:
+                if state.keys() != previous - {"requires", "history", "change_days", "before"}:
                     raise ValueError
                 state.update(requires={}, history={"floor": state["day"]}, change_days={}, before={})
+            if doc["format"] != "exposure-4":
+                if state.keys() != previous:
+                    raise ValueError
+                state.update({name: {} for name in NEW_SECTIONS})
+                history.initialize(state)
             if state.keys() != empty_state().keys() or type(state["day"]) is not int:
                 raise ValueError
             if any(not isinstance(v, dict) for k, v in state.items() if k != "day"):
                 raise ValueError
             floor = state["history"]["floor"]
-            if type(floor) is not int or not 0 <= floor <= state["day"]:
+            if type(floor) is not int or not 0 <= floor <= state["history"]["epoch"] <= state["day"]:
                 raise ValueError
             decoder = json.JSONDecoder()
 
