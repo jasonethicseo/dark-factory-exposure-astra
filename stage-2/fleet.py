@@ -241,12 +241,13 @@ def plan(s, day, slots):
                                package=item["package"], version=version)
                 bundles[slot].append((gain * dep["criticality"], count, upgrade))
 
-    # Sharing is free for beneficial upgrades to the same release. Avoid
-    # adding regressions to such a group. If the only remaining choices
-    # increase risk, one closure per remaining slot still satisfies rule 4.
+    # With spare slots, rule 4 requires every fixable deployment/package
+    # to receive an upgrade, even if the target opens a costlier exposure.
+    # At capacity, avoid adding harmful upgrades to a shared slot.
+    spare = len(bundles) < slots
     choices = []
     for slot, members in bundles.items():
-        selected = [m for m in members if m[0] >= 0]
+        selected = members if spare else [m for m in members if m[0] >= 0]
         if not selected:
             selected = [max(members, key=lambda m: (m[0], m[1], m[2]["deployment_id"]))]
         gain = sum(m[0] for m in selected)

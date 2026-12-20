@@ -82,6 +82,19 @@ class BundleTests(unittest.TestCase):
                          [("b", "0!1.0"), ("c", "0!1.0")])
         self.assertEqual(fleet.exposures(self.s, None, None, None, 1, "wren")["exposures"], [])
 
+    def test_spare_slots_require_every_possible_closure_even_when_risk_increases(self):
+        del self.s["deployments"]["c"]
+        self.s["opened"].clear()
+        advisories = self.s["advisories"]
+        del advisories["P"]
+        advisories["H"]["severity"] = 1
+        advisories["new"] = dict(advisories["H"], advisory_id="new", severity=100,
+                                 ranges=[dict(introduced="2", fixed=None)])
+        fleet.refresh(self.s)
+        plan = fleet.plan(self.s, 1, 2)
+        self.assertEqual(sorted(u["deployment_id"] for u in plan), ["a", "b"])
+        self.assertTrue(all(u["version"] in ("2.0", "3") for u in plan))
+
     def test_freeze_body(self):
         validate("freezes", {"deployment_id": "a", "day": 1, "from": 1, "until": 1})
         for start, end in ((0, 3), (3, 2), (True, 1), (2, 2.0)):
