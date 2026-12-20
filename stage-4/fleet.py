@@ -244,7 +244,9 @@ def plan(s, day, slots):
         if did in opened:
             opened[did] = {aid: start for aid, start in opened[did].items()
                            if aid not in periods or accepted_until(s, did, aid, day) is None}
-    s = dict(s, opened=opened, advisories=active)
+    # Scoring still needs the original opening dates when an acceptance
+    # expires before the deployment's next maintenance window.
+    s = dict(s, opened=opened, all_opened=s["opened"], advisories=active)
     if s.get("requires") or s.get("acceptances"):
         import planner
         return planner.plan(s, day, slots, frozen=frozen, release_events=_release_events,
