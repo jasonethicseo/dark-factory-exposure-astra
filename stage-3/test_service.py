@@ -31,7 +31,7 @@ ADVISORY = {"day": 2, "package": "lib", "advisory_id": "V", "severity": 90,
             "likelihood": 300, "ranges": [{"introduced": None, "fixed": "1.1.0"}]}
 
 
-class HTTPTests(unittest.TestCase):
+class HTTPCase(unittest.TestCase):
     def start(self):
         self.process = subprocess.Popen([
             sys.executable, "-B", "-c",
@@ -74,6 +74,8 @@ class HTTPTests(unittest.TestCase):
         finally:
             conn.close()
 
+
+class HTTPTests(HTTPCase):
     def test_dashboard_serves_local_page_without_credentials(self):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=2)
         self.addCleanup(conn.close)
@@ -107,7 +109,7 @@ class HTTPTests(unittest.TestCase):
             return self.request("/releases", "f", RELEASE, "shared", 201)
 
         with ThreadPoolExecutor(50) as pool:
-            self.assertEqual(list(pool.map(race, range(50))), [{"release": dict(RELEASE, ecosystem="plain")}] * 50)
+            self.assertEqual(list(pool.map(race, range(50))), [{"release": dict(RELEASE, ecosystem="plain", requires=[])}] * 50)
         self.request("/releases", "f", RELEASE, "other", 409)
         self.request("/deployments/A/scans", "s", SCAN, "shared")
         self.request("/advisories", "f", ADVISORY, "adv", 201)
@@ -149,6 +151,7 @@ class HTTPTests(unittest.TestCase):
         # test also runs in a standalone checkout without earlier stage files.
         state = reset(RESET)
         del state["yanked"], state["freezes"]
+        del state["history"], state["before"], state["change_days"], state["requires"]
         state["releases"]["lib"] = ["1.0.0"]
         state["day"] = 2
         state["deployments"]["A"].update(packages=SCAN["packages"], last_scan_day=2)
@@ -170,6 +173,28 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(current["packages"][0]["ecosystem"], "plain")
         self.request("/yanks", "f", dict(RELEASE, day=2), "yank")
         self.request("/deployments/A/scans", "s", SCAN, "new")
+
+    def test_stage_two_import_floor_survives_new_export_and_restart(self):
+        state = reset(RESET)
+        del state["history"], state["before"], state["change_days"], state["requires"]
+        state["day"] = 8
+        state["releases"]["heron/lib"] = ["1.0"]
+        release = dict(RELEASE, ecosystem="heron", version="1.0", day=8)
+        name = encode(["feed", "key"]).decode()
+        digest = hashlib.sha256(encode(["releases", None, release])).hexdigest()
+        row = encode(name) + b" " + encode([digest, 201, {"release": release}])
+        data = base64.b64encode(zlib.compress(encode(state) + b"\n" + row, 1)).decode()
+        doc = {"format": "exposure-2", "data": data, "sha256": hashlib.sha256(data.encode()).hexdigest()}
+        self.request("/_test/import", None, doc, expected=204)
+        self.request("/deployments/A/changes", "o", dict(day=12, criticality=5), "later")
+        doc = self.request("/_test/export", None)
+        self.request("/_test/import", None, doc, expected=204)
+        self.stop(self.process)
+        self.start()
+        for path in ("/summary", "/deployments/A", "/exposures"):
+            self.request(path + "?as_of=7", "o", expected=422)
+        self.assertEqual(self.request("/deployments/A?as_of=8", "t")["deployment"]["criticality"], 2)
+        self.assertEqual(self.request("/releases", "f", release, "key", 201), {"release": release})
 
     def test_freezes_yanks_grouped_slots_and_recovery(self):
         release = dict(RELEASE, ecosystem="heron")
@@ -257,4 +282,4 @@ class AtomicityTest(unittest.TestCase):
             dispatch(*request)
         self.assertEqual(store.state, reset(RESET))
         store.db.execute("DROP TRIGGER fault")
-        self.assertEqual(dispatch(*request), (201, {"release": dict(RELEASE, ecosystem="plain")}))
+        self.assertEqual(dispatch(*request), (201, {"release": dict(RELEASE, ecosystem="plain", requires=[])}))

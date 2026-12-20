@@ -5,7 +5,9 @@ import json
 import re
 from urllib.parse import parse_qs, unquote
 
+import dependencies
 import fleet
+import history
 from store import empty_state, encode
 from validation import valid_id, validate
 from versions import ECOSYSTEMS, package_key, version_key
@@ -88,14 +90,20 @@ def visible(state, did, team):
 
 
 def read(state, kind, target, team, query):
-    if kind == "summary":
-        return 200, fleet.summary(state)
     if kind == "advisory":
         return 200, {"advisory": state["advisories"][target]}
-    if kind == "deployment":
-        return 200, {"deployment": state["deployments"][target]}
 
     fields = parse_qs(query, keep_blank_values=True)
+    if kind in ("deployment", "summary"):
+        try:
+            day = history.parse_day(state, fields.get("as_of"))
+        except ValueError:
+            return INVALID
+        if kind == "deployment":
+            deployment, _ = history.lookup(state, target, day)
+            return 200, {"deployment": deployment}
+        return 200, fleet.summary(history.view(state, day))
+
     if any(len(values) != 1 for values in fields.values()):
         return INVALID
     did = fields.get("deployment_id", [None])[0]
@@ -112,7 +120,12 @@ def read(state, kind, target, team, query):
     ecosystem = fields.get("ecosystem", [None])[0]
     if ecosystem is not None and ecosystem not in ECOSYSTEMS:
         return INVALID
-    return 200, fleet.exposures(state, team or None, did, after, int(limit), ecosystem)
+    try:
+        day = history.parse_day(state, fields.get("as_of"))
+    except ValueError:
+        return INVALID
+    snapshot = history.view(state, day, did, team)
+    return 200, fleet.exposures(snapshot, team or None, did, after, int(limit), ecosystem)
 
 
 def released_as(state, item):
@@ -142,6 +155,8 @@ def check_plan(state, day, slots, upgrades):
                 or (did, package) in used or len(groups) > slots):
             raise RuntimeError("Invalid upgrade from planner")
         used.add((did, package))
+    if not dependencies.valid_plan(state, upgrades):
+        raise RuntimeError("Upgrade set breaks a package requirement")
 
 
 def apply(state, kind, target, body, changes, team):
@@ -168,6 +183,9 @@ def apply(state, kind, target, body, changes, team):
             return error("already_released")
         state["releases"].setdefault(package, []).append(body["version"])
         changes.append(("releases", package))
+        if body.setdefault("requires", []):
+            state["requires"].setdefault(package, {})[body["version"]] = body["requires"]
+            changes.append(("requires", package))
         result = 201, {"release": body}
     elif kind == "yanks":
         package = package_key(body)
@@ -212,12 +230,14 @@ def apply(state, kind, target, body, changes, team):
                 item.setdefault("ecosystem", "plain")
                 if released_as(state, item) is None:
                     return error("unknown_release")
+            history.remember(state, target, day, changes)
             dep["packages"] = sorted(body["packages"], key=lambda p: (p["ecosystem"], p["package"]))
             dep["last_scan_day"] = day
             state["day"] = day
             fleet.refresh(state, target)
             changes.append(("opened", target))
         else:
+            history.remember(state, target, day, changes)
             dep.update({k: v for k, v in body.items() if k != "day"})
         changes.append(("deployments", target))
         result = 200, {"deployment": dep}

@@ -13,12 +13,13 @@ def encode(value):
 
 def empty_state():
     return dict(day=0, credentials={}, tokens={}, deployments={}, releases={},
-                advisories={}, opened={}, plans={}, yanked={}, freezes={})
+                advisories={}, opened={}, plans={}, yanked={}, freezes={}, requires={},
+                history={"floor": 0}, change_days={}, before={})
 
 
 def upgrade_plain(state):
     """Upgrade current records only. Completed responses keep their original shape."""
-    if state.keys() != empty_state().keys() - {"yanked", "freezes"}:
+    if "yanked" in state or "freezes" in state:
         raise ValueError
     state.update(yanked={}, freezes={})
     for advisory in state["advisories"].values():
@@ -29,6 +30,25 @@ def upgrade_plain(state):
     for plan in state["plans"].values():
         for item in plan["upgrades"]:
             item["ecosystem"] = "plain"
+
+
+class Archive:
+    """Compress immutable rows once. SQLite remains the source of truth."""
+
+    def __init__(self):
+        self.stream = zlib.compressobj(1)
+        self.data = bytearray()
+
+    def append(self, section, name, value):
+        line = encode([section, name]) + b" " + value + b"\n"
+        self.data.extend(self.stream.compress(line))
+
+    def finish(self, state):
+        # Finalize a copy so export never changes the live stream.
+        stream = self.stream.copy()
+        tail = stream.compress(encode(dict(state, before={}))) + stream.flush()
+        data = base64.b64encode(self.data + tail).decode()
+        return {"format": "exposure-3", "data": data, "sha256": hashlib.sha256(data.encode()).hexdigest()}
 
 
 class Store:
@@ -49,8 +69,12 @@ class Store:
 
     def reload(self):
         state = empty_state()
-        for section, name, value in self.db.execute(
-                "SELECT section,name,value FROM records WHERE section != 'retry'"):
+        self.archive = Archive()
+        for section, name, value in self.db.execute("SELECT section,name,value FROM records"):
+            if section in ("retry", "before"):
+                self.archive.append(section, name, value)
+            if section == "retry":
+                continue
             if section == "day":
                 state["day"] = json.loads(value)
             else:
@@ -65,66 +89,91 @@ class Store:
             return json.loads(row[0])
 
     def commit(self, changes, name, record):
+        rows = [(section, key, encode(self.state[section][key])) for section, key in changes]
+        rows.append(("day", "", encode(self.state["day"])))
+        retry = encode(record)
         with self.db:
-            self.db.executemany("INSERT OR REPLACE INTO records VALUES(?,?,?)", (
-                (section, key, encode(self.state[section][key]))
-                for section, key in changes
-            ))
-            self.db.execute("INSERT OR REPLACE INTO records VALUES('day','',?)",
-                            (encode(self.state["day"]),))
-            self.db.execute("INSERT INTO records VALUES('retry',?,?)", (name, encode(record)))
+            self.db.executemany("INSERT OR REPLACE INTO records VALUES(?,?,?)", rows)
+            self.db.execute("INSERT INTO records VALUES('retry',?,?)", (name, retry))
+        for section, key, value in rows:
+            if section == "before":
+                self.archive.append(section, key, value)
+        self.archive.append("retry", name, retry)
 
     def replace(self, state, retries=()):
+        archive = Archive()
+
+        def rows():
+            yield "day", "", encode(state["day"])
+            for section, items in state.items():
+                if section == "day":
+                    continue
+                for name, item in items.items():
+                    value = encode(item)
+                    if section == "before":
+                        archive.append(section, name, value)
+                    yield section, name, value
+            for name, value in retries:
+                archive.append("retry", name, value)
+                yield "retry", name, value
+
         with self.db:
             self.db.execute("DELETE FROM records")
-            self.db.execute("INSERT INTO records VALUES('day','',?)", (encode(state["day"]),))
-            self.db.executemany("INSERT INTO records VALUES(?,?,?)", (
-                (section, name, encode(value))
-                for section, items in state.items() if section != "day"
-                for name, value in items.items()
-            ))
-            self.db.executemany("INSERT INTO records VALUES('retry',?,?)", retries)
+            self.db.executemany("INSERT INTO records VALUES(?,?,?)", rows())
         self.state = state
+        self.archive = archive
 
     def export(self):
-        # Retry bodies are already encoded. Avoid decoding every old scan
-        # just to write it back to the wire.
-        rows = self.db.execute("SELECT name,value FROM records WHERE section='retry' ORDER BY name")
-        lines = [encode(self.state)]
-        lines.extend(encode(name) + b" " + value for name, value in rows)
-        data = base64.b64encode(zlib.compress(b"\n".join(lines), 1)).decode()
-        return {"format": "exposure-2", "data": data, "sha256": hashlib.sha256(data.encode()).hexdigest()}
+        return self.archive.finish(self.state)
 
     def restore(self, doc):
         if (not isinstance(doc, dict) or doc.keys() != {"format", "data", "sha256"}
-                or doc["format"] not in ("exposure-1", "exposure-2") or not isinstance(doc["data"], str)
+                or doc["format"] not in ("exposure-1", "exposure-2", "exposure-3")
+                or not isinstance(doc["data"], str)
                 or hashlib.sha256(doc["data"].encode()).hexdigest() != doc["sha256"]):
             raise ValueError
         try:
             raw = zlib.decompress(base64.b64decode(doc["data"], validate=True))
-            lines = iter(raw.splitlines())
-            state = json.loads(next(lines))
+            legacy = doc["format"] != "exposure-3"
+            lines = raw.splitlines()
+            del raw
+            state = json.loads(lines.pop(0 if legacy else -1))
             if doc["format"] == "exposure-1":
                 upgrade_plain(state)
+            if doc["format"] != "exposure-3":
+                if state.keys() != empty_state().keys() - {"requires", "history", "change_days", "before"}:
+                    raise ValueError
+                state.update(requires={}, history={"floor": state["day"]}, change_days={}, before={})
             if state.keys() != empty_state().keys() or type(state["day"]) is not int:
                 raise ValueError
             if any(not isinstance(v, dict) for k, v in state.items() if k != "day"):
                 raise ValueError
+            floor = state["history"]["floor"]
+            if type(floor) is not int or not 0 <= floor <= state["day"]:
+                raise ValueError
             decoder = json.JSONDecoder()
 
-            def records():
-                for line in lines:
-                    name, end = decoder.raw_decode(line.decode("ascii"))
-                    if not isinstance(name, str) or line[end:end + 1] != b" ":
+            retries = []
+            for line in lines:
+                label, end = decoder.raw_decode(line.decode("ascii"))
+                section, name = ("retry", label) if legacy else label
+                if not isinstance(name, str) or line[end:end + 1] != b" ":
+                    raise ValueError
+                value = line[end + 1:]
+                if section == "before":
+                    if name in state["before"]:
                         raise ValueError
-                    value = line[end + 1:]
+                    state["before"][name] = json.loads(value)
+                elif section == "retry":
                     fingerprint, status, response = json.loads(value)
                     if not (isinstance(fingerprint, str) and type(status) is int
                             and isinstance(response, dict)):
                         raise ValueError
-                    yield name, value
-
-            self.replace(state, records())
-        except (zlib.error, StopIteration, AttributeError, TypeError, KeyError,
+                    retries.append((name, value))
+                else:
+                    raise ValueError
+            del lines
+            self.replace(state, retries)
+        except (zlib.error, IndexError, AttributeError, TypeError, KeyError,
                 sqlite3.IntegrityError) as exc:
             raise ValueError from exc
