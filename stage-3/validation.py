@@ -84,6 +84,28 @@ def _package(obj):
     return ecosystem
 
 
+def _range(interval, ecosystem):
+    _fields(interval, {"introduced", "fixed"})
+    start, end = interval["introduced"], interval["fixed"]
+    lower = None if start is None else version_key(start, ecosystem)
+    upper = None if end is None else version_key(end, ecosystem)
+    _require(lower is None or upper is None or lower < upper)
+
+
+def _release(obj):
+    _fields(obj, {"day", "package", "version"}, {"ecosystem", "requires"})
+    ecosystem = _package(obj)
+    version_key(obj["version"], ecosystem)
+    requirements = _list(obj.get("requires", []))
+    _require(len(requirements) <= 10)
+    seen = {obj["package"]}
+    for req in requirements:
+        _fields(req, {"package", "range"})
+        _package(req)
+        _distinct_add(seen, req["package"])
+        _range(req["range"], ecosystem)
+
+
 def _advisory(obj):
     _fields(obj, {"day", "package", "advisory_id", "severity", "likelihood", "ranges"}, {"ecosystem"})
     ecosystem = _package(obj)
@@ -93,11 +115,7 @@ def _advisory(obj):
     ranges = _list(obj["ranges"])
     _require(1 <= len(ranges) <= 10)
     for interval in ranges:
-        _fields(interval, {"introduced", "fixed"})
-        start, end = interval["introduced"], interval["fixed"]
-        lower = None if start is None else version_key(start, ecosystem)
-        upper = None if end is None else version_key(end, ecosystem)
-        _require(lower is None or upper is None or lower < upper)
+        _range(interval, ecosystem)
 
 
 def validate(kind, body):
@@ -114,7 +132,9 @@ def validate(kind, body):
             _require(body["role"] in ("feed", "scanner"))
         else:
             _require(valid_id(body["team_id"]))
-    elif kind in ("releases", "yanks"):
+    elif kind == "releases":
+        _release(body)
+    elif kind == "yanks":
         _fields(body, {"day", "package", "version"}, {"ecosystem"})
         version_key(body["version"], _package(body))
     elif kind == "freezes":

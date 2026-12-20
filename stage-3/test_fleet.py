@@ -48,7 +48,7 @@ class FleetTest(unittest.TestCase):
         self.s["advisories"]["A"]["exploited_day"] = 11
         self.assertEqual(fleet.exposures(self.s, None, "d", None, 1), {
             "exposures": [dict(deployment_id="d", advisory_id="A", package="lib", ecosystem="plain",
-                               version="2.0.0", opened_day=4, fix_by=11,
+                               version="2.0.0", via=["lib"], opened_day=4, fix_by=11,
                                exploited=True, overdue=False)],
             "has_more": False,
         })

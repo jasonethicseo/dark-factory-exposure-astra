@@ -4,6 +4,7 @@ from bisect import bisect_left
 from collections import defaultdict
 from functools import partial
 
+from dependencies import roots_by_package
 from versions import package_key, version_key
 
 
@@ -94,6 +95,7 @@ def exposures(s, team_id, deployment_id, after, limit, ecosystem=None):
             continue
         opened = s["opened"].get(did, {})
         running = {package_key(item): item["version"] for item in dep["packages"]}
+        via = None
         for aid in sorted(opened):
             if (did, aid) <= cursor:
                 continue
@@ -103,10 +105,13 @@ def exposures(s, team_id, deployment_id, after, limit, ecosystem=None):
                 continue
             if len(rows) == limit:
                 return {"exposures": rows, "has_more": True}
+            if via is None:
+                via = roots_by_package(s, dep["packages"])
             package = advisory["package"]
             deadline = opened[aid] + _grace(advisory["severity"])
             rows.append({
                 "deployment_id": did, "advisory_id": aid, "package": package,
+                "via": via[package_key(advisory)],
                 "ecosystem": eco, "version": running[package_key(advisory)], "opened_day": opened[aid],
                 "fix_by": deadline, "exploited": advisory["exploited_day"] is not None,
                 "overdue": s["day"] > deadline,
@@ -197,9 +202,13 @@ def _best_upgrade(current, opened, day, horizon, advisories, events):
 
 
 def plan(s, day, slots):
-    """Choose one target per deployment/package, then rank net loss avoided."""
+    """Independent releases can be ranked directly, others require joint planning."""
     if not slots:
         return []
+    if s.get("requires"):
+        import planner
+        return planner.plan(s, day, slots, frozen=frozen, affected=_affected,
+                            projected_cost=_projected_cost)
     groups = defaultdict(list)
     for advisory in s["advisories"].values():
         groups[package_key(advisory)].append(advisory)
