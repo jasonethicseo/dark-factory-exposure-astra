@@ -1,8 +1,22 @@
 # How jasonlab built Exposure
 
-In Stage 2 the Engineer, responsible for HTTP and storage, caught a planner bug in the Lead’s code. A deployment stayed exposed despite a spare slot. The Engineer had the full spec and could challenge the plan without editing the Lead’s file.
+This guide explains how our software factory works, how another team can set it up, and what happened when we ran it on the Exposure track.
 
-The mandates call for one writer per file at a time and give a separate Verifier authority to block acceptance without editing production code. Event numbers below count every entry in the `room.json` messages array from one, including tools and system events.
+The factory is four agents in one Band room. The Lead splits the work, writes part of the code and integrates it. The Engineer and Product build the rest. The Verifier, on a different model family, decides whether each stage passes. In the submitted run, one human message in the room started the work. The seats finished all four stages in 1h 37m, measured from their first to last message, and the final revision passed all 32 shipped checks in isolation.
+
+| To find out | Read |
+|---|---|
+| Who does what, and why we designed it this way | [Seats and design](#seats-and-design) |
+| How to run this factory on another problem | [Stand up a fresh factory](#stand-up-a-fresh-factory) |
+| How each stage moved through the room | [Follow the run in the room](#follow-the-run-in-the-room) |
+| What went wrong and how the agents fixed it | [What failed and how the band recovered](#what-failed-and-how-the-band-recovered) |
+| What it cost in time and tokens | [Time and model usage](#time-and-model-usage) |
+| How our other runs compared, including open-weight models | [Development experiments and trade-offs](#development-experiments-and-trade-offs) |
+| What the service does not guarantee | [Operating limits](#operating-limits) |
+
+Two rules shape the work. Each file has one writer at a time. No stage passes until the Verifier accepts it, and the Verifier does not edit production code. Every seat also gets the full spec for the active stage. In Stage 2 that let the Engineer, who owned HTTP and storage, find a bug in the Lead’s planner and challenge it without touching the Lead’s file.
+
+Numbers such as #741 count every entry in the `room.json` messages array from one, including tools and system events.
 
 ## Seats and design
 
